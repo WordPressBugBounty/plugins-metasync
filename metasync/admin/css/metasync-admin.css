@@ -597,6 +597,13 @@
     margin-bottom: 15px;
 }
 
+.metasync-sa-connect-note {
+    margin: -5px 0 15px;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--dashboard-text-secondary, #666);
+}
+
 .metasync-sa-reset-btn {
     background: #dc3545;
     color: #fff;

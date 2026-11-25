@@ -335,7 +335,11 @@ class Metasync_Auth_Manager {
      * Verify password and grant access
      *
      * @param string $password Password to verify
-     * @param string|array $valid_passwords Valid password(s) to check against
+     * @param string[]|callable $valid_passwords Valid password(s) to check
+     *        against, or a verifier callable that receives the candidate
+     *        password and returns true when it authenticates (used by the
+     *        white-label gate so the stored password is never decrypted into
+     *        a plaintext comparison list).
      * @param bool $persistent Whether to grant persistent access
      * @return bool True if password is valid and access granted, false otherwise
      */
@@ -344,23 +348,40 @@ class Metasync_Auth_Manager {
             return false;
         }
         $epoch_before = $this->context === 'whitelabel' ? self::get_revocation_epoch($this->context) : 0;
-        if (!is_array($valid_passwords)) {
-            $valid_passwords = array($valid_passwords);
-        }
 
-        // Remove unset/empty passwords, but keep the string '0' — a
-        // truthiness filter would silently drop a configured password of
-        // "0" and make it impossible to authenticate with.
-        $valid_passwords = array_filter($valid_passwords, function ($p) {
-            return null !== $p && '' !== $p;
-        });
+        // A static-method verifier shape that is NOT callable (e.g. a stale
+        // in-memory class during an in-request plugin file swap) must fail
+        // CLOSED: it must never fall through to the literal password-list
+        // branch, where the class/method strings would themselves become
+        // accepted passwords.
+        $verifier_shape = is_array($valid_passwords) && count($valid_passwords) === 2
+            && isset($valid_passwords[0], $valid_passwords[1])
+            && is_string($valid_passwords[0]) && is_string($valid_passwords[1]);
 
-        if (empty($valid_passwords)) {
+        if (is_callable($valid_passwords) && !is_string($valid_passwords)) {
+            $password_valid = (bool) call_user_func($valid_passwords, (string) $password);
+        } elseif ($verifier_shape) {
             return false;
-        }
+        } else {
+            if (!is_array($valid_passwords)) {
+                $valid_passwords = array($valid_passwords);
+            }
 
-        // Check if password matches any valid password
-        $password_valid = in_array($password, $valid_passwords, true);
+            // Remove empty passwords, but keep the string '0' — a
+            // truthiness filter would silently drop a configured password of
+            // "0" and make it impossible to authenticate with. (Elements are
+            // strings here; null filtering is not needed.)
+            $valid_passwords = array_filter($valid_passwords, static function ($p) {
+                return '' !== $p;
+            });
+
+            if (empty($valid_passwords)) {
+                return false;
+            }
+
+            // Check if password matches any valid password
+            $password_valid = in_array($password, $valid_passwords, true);
+        }
 
         if ($password_valid) {
             if ($this->context === 'whitelabel' && $epoch_before !== self::get_revocation_epoch($this->context)) {

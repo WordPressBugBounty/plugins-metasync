@@ -487,13 +487,35 @@ class Metasync_Robots_Txt
         // actually enabled/generated. When it is off the URL does not serve
         // valid XML (it 404s or returns an HTML page), so pointing crawlers at
         // it is wrong.
-        // Same-statement guard: an absent headless class (upgrade window,
-        // isolated harness) must mean "not headless", so the line is written.
-        if ($this->sitemap_feature_enabled() && (!class_exists('Metasync_Headless_Config') || !Metasync_Headless_Config::is_active())) {
+        //
+        // Headless mode suppresses the line for the same reason from the other
+        // side: the sitemap XML only ever exists on this WordPress backend, and
+        // the public site is a separate frontend that serves its own
+        // robots.txt. Advertising the backend URL there would send crawlers to
+        // a host that is not the public site, so the line is dropped rather
+        // than rewritten (a frontend URL would simply 404).
+        if ($this->sitemap_feature_enabled() && !$this->headless_mode_active()) {
             $content .= "\n\nSitemap: {$site_url}/sitemap_index.xml";
         }
 
         return $content;
+    }
+
+    /**
+     * Whether headless mode is switched on and usable.
+     *
+     * Kept behind class_exists() because this file is required directly by
+     * several callers (the sitemap generator, the MCP tools) that do not
+     * themselves load the headless configuration. A bare static call fatals in
+     * that situation, and a robots.txt template is not worth a fatal error —
+     * an unavailable class means "not headless", which is the behaviour every
+     * install had before headless mode existed.
+     *
+     * @return bool
+     */
+    private function headless_mode_active()
+    {
+        return class_exists('Metasync_Headless_Config') && Metasync_Headless_Config::is_active();
     }
 
     /**

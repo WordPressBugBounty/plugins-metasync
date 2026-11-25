@@ -4,7 +4,7 @@ Tags: seo, ai seo, otto, otto seo, schema
 Requires at least: 6.3
 Tested up to: 7.1
 Requires PHP: 8.1
-Stable tag: 2.7.7
+Stable tag: 2.7.8
 License: GPL v3
 License URI: https://www.gnu.org/licenses/gpl-3.0.txt
 
@@ -113,6 +113,27 @@ Yes. The 404 Monitor logs every not-found URL with hit counts and suggests redir
 2.7.4 protects the plugin authorization token, reports lost connections only after repeated failures, and makes REST publishing, imports and OTTO link handling more reliable. Update for the latest security and stability improvements.
 
 == Changelog ==
+= 2.7.8 =
+* Fix: Sync History duplicate detection uses the site-local clock and the operation key, so valid entries are no longer dropped when local time disagrees with UTC
+* Fix: The MCP missing-meta finder applies result limits after filtering, so "any" and typed filters return complete results, and the query is much faster on large sites
+* Fix: Redirect loop detection now catches self-matching start, contains and wildcard patterns before a rule can be saved
+* Fix: Redirect destinations may again use regex capture placeholders such as $1, so valid regex destinations are no longer rejected
+* Fix: In headless mode, the SEO title and description follow the global SEO priority setting and each post's OTTO toggle, matching the rendered WordPress page
+* Fix: In headless mode, keywords and Open Graph/Twitter fields also honor the SEO priority setting and the OTTO toggle, keeping the headless payload consistent with the rendered page
+* Fix: The CSS minifier keeps zero values with units inside custom properties and math functions, preserving Elementor background overlays and similar computed styles
+* Fix: Keyword demotion anchors are now applied when OTTO-persisted content has priority, instead of being skipped
+* Fix: Telemetry and error reports identify the plugin by its current name, including white-label names, instead of the retired brand
+* Fix: The white-label settings file is deleted from the plugin directory once imported, so its credentials are never left web-readable
+* Fix: The white-label gate password is verified by a one-way hash instead of comparing plaintext
+* Improvement: Feature settings and usage are tracked with product analytics across the plugin's admin screens
+* Improvement: Low-volume analytics now cover upgrades, the setup wizard, OTTO health and MCP outcomes
+* Improvement: In headless mode, the sitemap is now also published as GraphQL data
+* Improvement: The headless SEO surface is now available over REST as well as GraphQL, serving the same data under the same priority rules
+* Improvement: Redirections gain a Contains match type, matching the documented behavior
+* Improvement: The feedback notice is shown at most once per month
+* Improvement: An OTTO Visitor Analytics loader tag can be served on plugin sites
+* Improvement: The connect screen notes that only account owners or admins can connect a site
+
 = 2.7.7 =
 * Fix: When OTTO delivers only part of its optimization data, the missing title or description now falls back to its normal source instead of being dropped
 * Fix: Robots directives no longer conflict with third-party SEO plugins — a page set to noindex outputs a single robots tag and the third-party plugin's competing tag is suppressed

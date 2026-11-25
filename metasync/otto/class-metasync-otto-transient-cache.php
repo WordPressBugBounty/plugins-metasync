@@ -15,6 +15,12 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
+# Guarded like the vendor autoload in otto_pixel.php: a partial plugin update
+# that lands this file before the analytics file must not white-screen the site.
+if (is_readable(__DIR__ . '/class-metasync-otto-analytics.php')) {
+    require_once __DIR__ . '/class-metasync-otto-analytics.php';
+}
+
 class Metasync_Otto_Transient_Cache {
 
     /**
@@ -642,10 +648,21 @@ class Metasync_Otto_Transient_Cache {
             if ($response_code === 404) {
                 $this->last_fetch_was_404 = true;
                 $this->reset_breaker();
+                # The site-level analytics block rides on 404 bodies too.
+                # Only a body that decodes counts as an answer: a gateway or WAF
+                # error page is also a 404, and says nothing about analytics.
+                $not_found = json_decode((string) wp_remote_retrieve_body($response), true);
+                if (is_array($not_found) && class_exists('Metasync_Otto_Analytics')) {
+                    Metasync_Otto_Analytics::record($not_found['analytics'] ?? null);
+                }
                 return [];
             }
             if ($response_code === 204) {
                 $this->reset_breaker();
+                # 204: site not engaged or not found, so analytics is off.
+                if (class_exists('Metasync_Otto_Analytics')) {
+                    Metasync_Otto_Analytics::record(null);
+                }
                 return [];
             }
 
@@ -693,6 +710,16 @@ class Metasync_Otto_Transient_Cache {
 
         # A clean 200 means the upstream is healthy again — close the breaker.
         $this->reset_breaker();
+
+        # The `analytics` block is site-level data, not a URL suggestion: hand it
+        # to the analytics loader and keep it out of the cached suggestions. A
+        # definitive answer without a valid block means analytics is off.
+        if (is_array($data)) {
+            if (class_exists('Metasync_Otto_Analytics')) {
+                Metasync_Otto_Analytics::record($data['analytics'] ?? null);
+            }
+            unset($data['analytics']);
+        }
 
         return $data;
     }
@@ -805,9 +832,15 @@ class Metasync_Otto_Transient_Cache {
         # Short-circuits, so the extra read only happens on the sub-threshold
         # failure path, which is rare.
         if ($failures >= self::BREAKER_FAILURE_THRESHOLD || get_transient($open_key) !== false) {
+            # Only the closed -> open transition is reported (analytics, at most
+            # once a day). Read before the write; this path is the failure path.
+            $was_open = get_transient($open_key) !== false;
             # Re-writing this also refreshes its TTL, so the open marker cannot
             # expire underneath a sustained outage.
             set_transient($open_key, time() + self::BREAKER_COOLOFF, self::BREAKER_COOLOFF * 10);
+            if (!$was_open) {
+                $this->track_breaker('otto_breaker_opened');
+            }
         }
     }
 
@@ -821,9 +854,28 @@ class Metasync_Otto_Transient_Cache {
         # Guarded so a healthy site is not issuing deletes on every cache MISS.
         # counter_get()/counter_delete() for the tally because with an object
         # cache it does not live in the transient namespace.
-        if (get_transient($open_key) !== false || $this->counter_get($fail_key) > 0) {
+        $was_open = get_transient($open_key) !== false;
+        if ($was_open || $this->counter_get($fail_key) > 0) {
             delete_transient($open_key);
             $this->counter_delete($fail_key);
+            if ($was_open) {
+                $this->track_breaker('otto_breaker_recovered');
+            }
+        }
+    }
+
+    /**
+     * Analytics for breaker state changes: no properties, at most once a day,
+     * consent-gated inside the wrapper, and never allowed to throw.
+     */
+    private function track_breaker($event) {
+        if (!class_exists('Metasync_PostHog')) {
+            return;
+        }
+        try {
+            Metasync_PostHog::feature_once($event, array(), 'breaker', DAY_IN_SECONDS);
+        } catch (\Throwable $ignored) {
+            // Best-effort.
         }
     }
 

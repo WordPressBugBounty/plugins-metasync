@@ -110,6 +110,94 @@ class Metasync_Sitemap_Generator
     private $rebuild_lock_shutdown_registered = false;
 
     /**
+     * Transient holding the collected URL list as data, for callers that need
+     * the entries rather than the XML.
+     *
+     * @var string
+     */
+    const ENTRIES_TRANSIENT = 'metasync_sitemap_entries';
+
+    /**
+     * Short-lived flag marking that a request is already rebuilding the entry
+     * list, so a burst of cache misses does not start a whole-catalog crawl
+     * each.
+     *
+     * @var string
+     */
+    const ENTRIES_LOCK_TRANSIENT = 'metasync_sitemap_entries_lock';
+
+    /**
+     * Option set when the operator deletes the general sitemap, so a later
+     * cache miss does not resurrect it as data. The field contract says the
+     * entry list "goes wherever the general XML goes"; without this marker a
+     * delete would be undone by the next read's deferred rebuild. Cleared by
+     * every legitimate store, so a real generation is what brings the data
+     * back.
+     *
+     * @var string
+     */
+    const ENTRIES_DELETED_OPTION = 'metasync_sitemap_entries_deleted';
+
+    /**
+     * Monotonic counter bumped by every invalidation (a save, a settings
+     * change, a delete). A deferred rebuild captures it before its crawl and
+     * re-checks it before storing, so a collection that started before a
+     * change can never become the stored truth after it.
+     *
+     * @var string
+     */
+    const ENTRIES_GENERATION_OPTION = 'metasync_sitemap_entries_generation';
+
+    /**
+     * Last terminal outcome of the deferred entry-list rebuild, recorded when
+     * a rebuild the surface was counting on failed (exception, empty
+     * collection, refused sources, failed write). Read by the XML sitemap
+     * admin page; cleared by the next successful rebuild.
+     *
+     * @var string
+     */
+    const ENTRIES_REBUILD_STATUS_OPTION = 'metasync_sitemap_entries_rebuild_status';
+
+    /**
+     * Cron event that rebuilds the entry list off the request path. The
+     * collect is a whole-catalog crawl with per-post cache cleaning; running
+     * it inside a page's GraphQL query puts a duration-unbounded job on an
+     * endpoint with no auth gate, where a fatal takes the whole content query
+     * down and, because nothing was stored, the next request repeats it.
+     *
+     * @var string
+     */
+    const ENTRIES_REBUILD_EVENT = 'metasync_sitemap_entries_rebuild';
+
+    /**
+     * Option holding the reason the last generation was abandoned, for the
+     * admin notice. Absent once a generation succeeds.
+     *
+     * @var string
+     */
+    const FAILURE_NOTICE_OPTION = 'metasync_sitemap_generation_failure';
+
+    /**
+     * How many URLs each source offered to the headless URL builder during the
+     * last collection, and how many it refused. Keyed `post:<post_type>` and
+     * `term:<taxonomy>`.
+     *
+     * Counted per post type and per taxonomy rather than as one total, because
+     * the sources fail independently. Under the plain permalink structure
+     * WordPress gives pages a real path but posts only `?p=123`, which the
+     * builder refuses — so a site with both would convert every page, fail
+     * every post, and a combined tally would call that a success while the
+     * entire blog quietly disappeared from the sitemap.
+     *
+     * The homepage is not counted. from_path('/') cannot fail while headless is
+     * active, so including it would guarantee at least one conversion and make
+     * a whole-sitemap check unable to fail.
+     *
+     * @var array<string,array<string,int>>
+     */
+    private $conversion_tally = array();
+
+    /**
      * Initialize the class and set its properties.
      */
     public function __construct()
@@ -124,6 +212,15 @@ class Metasync_Sitemap_Generator
         // below was registered unconditionally on every front-end request, which
         // silently shadowed another sitemap plugin, could not be turned off from
         // the UI, and even regenerated our sitemap on access after a delete.
+        // Under active headless the backend must not serve a core-owned
+        // sitemap at all. The per-entry rehost cannot exclude an entry
+        // (core appends each filtered value into its URL list verbatim),
+        // so a URL the builder refuses would ship an empty <loc> instead
+        // of being dropped — and the public frontend serves its own
+        // sitemap from the GraphQL data surface. Registered regardless of
+        // our own sitemap feature, like the headless mode itself.
+        add_filter('wp_sitemaps_enabled', array($this, 'core_sitemaps_off_under_headless'));
+
         if ($this->is_sitemap_enabled()) {
             // Disable WordPress core sitemap so we don't serve duplicate sitemaps
             // to search engines.
@@ -457,7 +554,18 @@ class Metasync_Sitemap_Generator
         # the switch-on retracted. Generation would do it, but generation is
         # lazy and a backend that serves a sitemap without advertising it in
         # robots.txt stays that way until something else happens to rebuild.
-        if (!class_exists('Metasync_Headless_Config') || !Metasync_Headless_Config::is_active()) {
+        #
+        # Gated twice, deliberately: the headless class must exist (an absent
+        # class means an upgrade window, where writing files is the wrong
+        # move), and our own sitemap feature must be on — with the feature
+        # off MetaSync serves no sitemap, so restoring the line would
+        # advertise a URL that 404s, or create a robots.txt that never
+        # existed.
+        if (
+            class_exists('Metasync_Headless_Config')
+            && !Metasync_Headless_Config::is_active()
+            && $this->is_sitemap_enabled()
+        ) {
             $this->update_robots_txt_sitemap();
         }
     }
@@ -522,7 +630,7 @@ class Metasync_Sitemap_Generator
      */
     private function retract_stale_robots_sitemap_lines()
     {
-        if (!class_exists('Metasync_Headless_Config') || !Metasync_Headless_Config::is_active()) {
+        if (!$this->headless_active()) {
             return;
         }
 
@@ -566,6 +674,24 @@ class Metasync_Sitemap_Generator
     }
 
     /**
+     * Whether core-owned sitemaps may serve, given the headless mode.
+     *
+     * Runs on the wp_sitemaps_enabled filter. Kept as a named callback so
+     * the decision (and its guard) stays inspectable; returning false only
+     * while headless is active, and passing the value through otherwise.
+     *
+     * @param bool $enabled Whether core sitemaps are enabled so far.
+     * @return bool
+     */
+    public function core_sitemaps_off_under_headless($enabled)
+    {
+        if (!$enabled) {
+            return false;
+        }
+        return !class_exists('Metasync_Headless_Config') || !Metasync_Headless_Config::is_active();
+    }
+
+    /**
      * Mark cached sitemaps out of date without deleting the live documents.
      *
      * The previous copy stays readable until a successful rebuild swaps in
@@ -575,6 +701,22 @@ class Metasync_Sitemap_Generator
      */
     private function mark_sitemaps_stale()
     {
+        // The data copy does not keep a last-known-good: null reads as
+        // "no answer" and a frontend keeps its previous copy, which is
+        // strictly safer than serving entries that predate this change
+        // (a new domain, a new catalog) until a TTL lapses. The next data
+        // read schedules a single cron rebuild behind a lock, so the crawl
+        // happens off the request path and at most once per lock window.
+        delete_transient(self::ENTRIES_TRANSIENT);
+        // The generation bump is the veto over any rebuild already mid-crawl,
+        // and only the headless surface keeps a rebuild cron alive — a normal
+        // site must not take an option write on every save for data nothing
+        // on it reads. (The transient delete above is a cheap miss there, and
+        // it still drops a leftover copy the moment headless goes off; the
+        // crawl itself re-gates on headless before storing.)
+        if (class_exists('Metasync_Headless_Config') && Metasync_Headless_Config::is_enabled()) {
+            update_option(self::ENTRIES_GENERATION_OPTION, self::entries_generation() + 1, false);
+        }
         $news = get_option('metasync_news_sitemap_settings', array());
         $video = get_option('metasync_video_sitemap_settings', array());
         update_option('metasync_sitemap_stale', array(
@@ -700,6 +842,13 @@ class Metasync_Sitemap_Generator
     /**
      * Generate the XML sitemap (split into multiple files if needed)
      *
+     * Builds every file in memory first and only then replaces what is stored.
+     * The previous version deleted the existing sitemap before collecting a
+     * single URL, so any failure after that point left the site with no sitemap
+     * at all and no robots.txt line pointing at one — the state was destroyed
+     * before there was a replacement for it. Nothing here is destructive until
+     * the whole document set has been built and checked.
+     *
      * @return bool|WP_Error True on success, WP_Error on failure
      */
     public function generate_sitemap( $track_generation = false )
@@ -718,6 +867,20 @@ class Metasync_Sitemap_Generator
 
             if (empty($all_urls)) {
                 return new WP_Error('no_urls', 'No URLs found to include in sitemap.');
+            }
+
+            // A source that offered URLs and had every one refused is a
+            // conversion failure, not an empty site. Publishing that would
+            // replace a working sitemap with a homepage-only one.
+            $failed_sources = $this->failed_conversion_sources();
+
+            if (!empty($failed_sources)) {
+                $this->record_generation_failure($failed_sources);
+
+                return new WP_Error(
+                    'sitemap_conversion_failed',
+                    'No URL from ' . $this->describe_sources($failed_sources) . ' could be converted to the frontend domain; kept the previous sitemap.'
+                );
             }
 
             // Split URLs into chunks
@@ -792,10 +955,22 @@ class Metasync_Sitemap_Generator
                 return false;
             }
 
+            // Keep the entries as data for the headless GraphQL surface, so the
+            // frontend's list and the XML always describe the same collection.
+            // Gated on the flag (not the domain) so normal installs never
+            // write a catalog-sized transient nothing on them reads.
+            if (class_exists('Metasync_Headless_Config') && Metasync_Headless_Config::is_enabled()) {
+                $this->store_sitemap_entries($all_urls);
+            }
+
             // Store sitemap info for admin display
             update_option('metasync_sitemap_files', $sitemap_files);
             update_option('metasync_sitemap_total_urls', count($all_urls));
             update_option('metasync_sitemap_last_generated', current_time('mysql'));
+
+            // A generation got through, so any earlier failure no longer
+            // describes the current state and its notice must not keep showing.
+            delete_option(self::FAILURE_NOTICE_OPTION);
 
             // Consent-gated product analytics: only callers passing
             // $track_generation (the manual admin buttons) report; auto
@@ -806,6 +981,7 @@ class Metasync_Sitemap_Generator
                     'url_count' => count($all_urls),
                 ));
             }
+
 
             // Auto-update robots.txt with sitemap index URL
             $robots_result = $this->update_robots_txt_sitemap();
@@ -829,6 +1005,391 @@ class Metasync_Sitemap_Generator
     }
 
     /**
+     * The sitemap's URL list as data rather than XML.
+     *
+     * Exists for the headless GraphQL surface: a frontend on another domain
+     * cannot fetch our XML files, so it needs the same entries as queryable
+     * data and serves them at whatever routes it uses.
+     *
+     * Reads the copy stored by {@see generate_sitemap()}. It deliberately does
+     * NOT collect on every call. {@see collect_all_urls()} is a whole-catalog
+     * crawl — a paged WP_Query over every published post plus per-taxonomy
+     * aggregate SQL — and it calls clean_post_cache() on every post it touches
+     * to keep memory flat. That is correct for a generation run and wrong on a
+     * request path: GraphQL is typically unauthenticated, so running it per
+     * query would let any caller walk the whole catalog and evict every post
+     * from the object cache while doing it.
+     *
+     * The stored copy stays current because every successful generation
+     * rewrites it ({@see generate_sitemap()}), and it is dropped wherever the
+     * XML is replaced or deleted ({@see commit_staged_sitemaps()} and
+     * {@see delete_sitemap()}), so the two can never disagree for long. The
+     * live collection below is only the cold-start path.
+     *
+     * @return array<int,array<string,string>>|null Entries, or null when the
+     *                                              list cannot be produced
+     *                                              right now. Null means "no
+     *                                              answer", which a caller must
+     *                                              not confuse with a site that
+     *                                              genuinely has no URLs.
+     */
+    public function get_sitemap_entries()
+    {
+        // The XML serve path gates on the sitemap feature; the data path must
+        // match it or turning the feature off would keep publishing URLs as
+        // data that the plugin refuses to publish as XML.
+        if (!$this->is_sitemap_enabled()) {
+            return null;
+        }
+
+        // A deleted sitemap stays deleted: the operator removed the XML on
+        // purpose, and the entry list goes wherever the XML goes. This is
+        // checked BEFORE the stored copy on purpose: a rebuild that stored
+        // its collection in the same breath as a delete (the two run in
+        // different processes, so no in-memory ordering exists) must not
+        // sneak the list back into service. Only a real generation, which
+        // clears the marker in store_sitemap_entries(), brings the surface
+        // back.
+        if (get_option(self::ENTRIES_DELETED_OPTION, false)) {
+            return null;
+        }
+
+        $stored = get_transient(self::ENTRIES_TRANSIENT);
+
+        if (is_array($stored)) {
+            return $stored;
+        }
+
+        // Cold cache. The rebuild happens in cron, not here: collect_all_urls()
+        // is a duration-unbounded whole-catalog crawl, and this method runs on
+        // the headless GraphQL endpoint a frontend page query shares, so a
+        // synchronous crawl here can fatal the page and then repeat on every
+        // following request. The lock throttles duplicate scheduling, and a
+        // null answer tells the frontend to keep its previously fetched copy.
+        if (!get_transient(self::ENTRIES_LOCK_TRANSIENT)) {
+            set_transient(self::ENTRIES_LOCK_TRANSIENT, 1, 60);
+            wp_schedule_single_event(time(), self::ENTRIES_REBUILD_EVENT);
+            // The check-then-set above is not atomic, so two simultaneous
+            // misses can both reach the schedule. That race is bounded, not
+            // harmful: wp_schedule_single_event() collapses duplicate
+            // hook+args events within its 10-minute window, and the handler
+            // no-ops once any run has stored the list.
+        }
+
+        return null;
+    }
+
+    /**
+     * Rebuild the entry list from cron, off the request path.
+     *
+     * Scheduled by get_sitemap_entries() on a cache miss. Re-checks every
+     * gate at fire time — the feature or the sitemap may have been turned
+     * off, or the list deleted, between scheduling and now — then collects
+     * once and stores. Because the collection itself is a slow whole-catalog
+     * crawl, every gate is verified a second time against the state the site
+     * is in when the crawl finishes: a delete, a feature or headless toggle,
+     * or any invalidation that bumped the generation during the crawl all
+     * veto the store, so the rebuild can neither resurrect a deleted list nor
+     * overwrite a newer invalidation with a stale collection. Failure paths
+     * store nothing and clear the lock; the next cache miss schedules a
+     * fresh attempt.
+     *
+     * @return void
+     */
+    public static function rebuild_sitemap_entries()
+    {
+        $generator = new self();
+
+        if (!self::rebuild_conditions_hold($generator)) {
+            delete_transient(self::ENTRIES_LOCK_TRANSIENT);
+            return;
+        }
+
+        $captured_generation = self::entries_generation();
+
+        try {
+            $entries = $generator->collect_all_urls();
+        } catch (Throwable $e) {
+            self::record_rebuild_outcome('exception');
+            delete_transient(self::ENTRIES_LOCK_TRANSIENT);
+            return;
+        }
+
+        // An empty result is not stored: an empty sitemap de-indexes a site,
+        // so it must never be something a transient can hold on to.
+        if (empty($entries)) {
+            self::record_rebuild_outcome('empty_collection');
+            delete_transient(self::ENTRIES_LOCK_TRANSIENT);
+            return;
+        }
+
+        // The same verdict the XML generation applies: a source that offered
+        // URLs and had every one refused is a conversion failure, not a
+        // catalog. Storing the survivors would publish a partial sitemap the
+        // XML side refuses to ship.
+        if (!empty($generator->failed_conversion_sources())) {
+            self::record_rebuild_outcome('refused_sources');
+            delete_transient(self::ENTRIES_LOCK_TRANSIENT);
+            return;
+        }
+
+        if (!self::rebuild_conditions_hold($generator, $captured_generation)) {
+            delete_transient(self::ENTRIES_LOCK_TRANSIENT);
+            return;
+        }
+
+        // Store while the lock is still held: releasing it first would open a
+        // window where a concurrent miss schedules a redundant rebuild against
+        // a list that is about to land anyway.
+        if (!$generator->store_sitemap_entries($entries, $captured_generation)) {
+            self::record_rebuild_outcome('store_failed');
+        } else {
+            delete_option(self::ENTRIES_REBUILD_STATUS_OPTION);
+        }
+        delete_transient(self::ENTRIES_LOCK_TRANSIENT);
+    }
+
+    /**
+     * Record why a deferred rebuild the surface was counting on did not
+     * produce a list. Gated exits (feature off, headless off, deleted, a
+     * newer invalidation) are deliberate states, not failures, and are not
+     * recorded; the XML sitemap admin page surfaces what this writes.
+     *
+     * @param string $outcome
+     * @return void
+     */
+    private static function record_rebuild_outcome($outcome)
+    {
+        update_option(self::ENTRIES_REBUILD_STATUS_OPTION, array(
+            'outcome' => $outcome,
+            'at' => current_time('mysql'),
+        ), false);
+    }
+
+    /**
+     * Every precondition that must hold for a deferred rebuild to be allowed
+     * to collect (and, re-checked, to store what it collected).
+     *
+     * @param self $generator
+     * @param int|null $captured_generation When given, the generation the
+     *                                      crawl started under; a mismatch
+     *                                      means an invalidation landed since.
+     * @return bool
+     */
+    private static function rebuild_conditions_hold($generator, $captured_generation = null)
+    {
+        if (!$generator->is_sitemap_enabled()) {
+            return false;
+        }
+
+        if (get_option(self::ENTRIES_DELETED_OPTION, false)) {
+            return false;
+        }
+
+        if (is_array(get_transient(self::ENTRIES_TRANSIENT))) {
+            return false;
+        }
+
+        // The entry list is headless-only data. The XML generation gates its
+        // store on headless mode, and the rebuild must not store a weaker
+        // list than that: with headless off, collect_all_urls() returns raw
+        // backend permalinks, which must never become the stored truth.
+        if (!class_exists('Metasync_Headless_Config') || !Metasync_Headless_Config::is_enabled()) {
+            return false;
+        }
+
+        if (null !== $captured_generation && self::entries_generation() !== $captured_generation) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * The current invalidation generation. Bumped by mark_sitemaps_stale()
+     * and delete_sitemap(); read by the deferred rebuild to detect that its
+     * crawl predates a change.
+     *
+     * @return int
+     */
+    private static function entries_generation()
+    {
+        return (int) get_option(self::ENTRIES_GENERATION_OPTION, 0);
+    }
+
+    /**
+     * Keep the collected entries alongside the generated XML.
+     *
+     * Same 30-day TTL as the virtual sitemap files, for the same reason: the
+     * copy is replaced on every regeneration, so the expiry is a floor against
+     * indefinite staleness rather than the thing that keeps it fresh.
+     *
+     * @param array<int,array<string,string>> $entries
+     * @param int|null $captured_generation When given, the generation the
+     *                                      caller collected under. The delete
+     *                                      marker is cleared only if no
+     *                                      invalidation or delete has landed
+     *                                      since, so a racing delete's
+     *                                      verdict survives a late store.
+     * @return bool True when the list was stored. False when the write
+     *              failed, in which case the delete marker is left untouched:
+     *              clearing it first would turn a failed write into a
+     *              resurrection window on the next deferred rebuild.
+     */
+    private function store_sitemap_entries($entries, $captured_generation = null)
+    {
+        // Store first, clear the marker only once the write held. A failed
+        // write must leave the "deleted" verdict standing, not arm the next
+        // cold miss to resurrect the list.
+        if (!set_transient(self::ENTRIES_TRANSIENT, $entries, 30 * DAY_IN_SECONDS)) {
+            return false;
+        }
+
+        // An explicit generation (no captured generation) is the operator's
+        // own revive; anything the deferred rebuild stores must still be the
+        // freshest generation when it lands.
+        if (null === $captured_generation || self::entries_generation() === $captured_generation) {
+            delete_option(self::ENTRIES_DELETED_OPTION);
+        }
+
+        return true;
+    }
+
+    /**
+     * Whether headless delivery is configured and usable.
+     *
+     * Guarded with class_exists() rather than calling the config directly. This
+     * file is require_once'd on its own by several callers that do not load the
+     * headless classes — the MCP sitemap tools among them — so a bare static
+     * call here is a fatal on those paths, not a false negative. Absent config
+     * means "not headless", which is the behaviour that predates the mode.
+     *
+     * @return bool
+     */
+    private function headless_active()
+    {
+        return class_exists('Metasync_Headless_Config') && Metasync_Headless_Config::is_active();
+    }
+
+    /**
+     * Record one conversion attempt against its source.
+     *
+     * @param string $source  `post:<post_type>` or `term:<taxonomy>`
+     * @param bool   $refused Whether the builder declined to produce a URL
+     * @return void
+     */
+    private function tally_conversion($source, $refused)
+    {
+        if (!isset($this->conversion_tally[$source])) {
+            $this->conversion_tally[$source] = array('offered' => 0, 'refused' => 0);
+        }
+
+        $this->conversion_tally[$source]['offered']++;
+
+        if ($refused) {
+            $this->conversion_tally[$source]['refused']++;
+        }
+    }
+
+    /**
+     * Which sources, if any, failed to convert entirely during the last
+     * collection.
+     *
+     * A source counts as failed only when every URL it offered was refused.
+     * Offering none is not a failure — a site may legitimately have no terms in
+     * a taxonomy, or the operator may have excluded a whole post type — and
+     * treating that as one would refuse to publish a perfectly good sitemap.
+     *
+     * @return array<int,string> Source keys, empty when nothing failed.
+     */
+    public function failed_conversion_sources()
+    {
+        $failed = array();
+
+        foreach ($this->conversion_tally as $source => $tally) {
+            if ($tally['offered'] > 0 && $tally['refused'] === $tally['offered']) {
+                $failed[] = $source;
+            }
+        }
+
+        return $failed;
+    }
+
+    /**
+     * Turn source keys into something an operator can read.
+     *
+     * @param array<int,string> $sources
+     * @return string
+     */
+    private function describe_sources($sources)
+    {
+        $described = array();
+
+        foreach ($sources as $source) {
+            $parts = explode(':', $source, 2);
+
+            if (count($parts) === 2 && $parts[0] === 'post') {
+                $described[] = 'post type "' . $parts[1] . '"';
+                continue;
+            }
+
+            if (count($parts) === 2 && $parts[0] === 'term') {
+                $described[] = 'taxonomy "' . $parts[1] . '"';
+                continue;
+            }
+
+            $described[] = $source;
+        }
+
+        return implode(', ', $described);
+    }
+
+    /**
+     * Record that a generation was abandoned, for the operator to find.
+     *
+     * There is no admin present on the path that matters — regeneration is
+     * lazy, triggered by a crawler — so the WP_Error the caller gets is
+     * returned into code that ignores it. This leaves something durable
+     * instead: a log entry, and an option the admin notice reads.
+     *
+     * @param array<int,string> $sources
+     * @return void
+     */
+    private function record_generation_failure($sources)
+    {
+        $message = 'Sitemap generation abandoned: every URL from ' . $this->describe_sources($sources)
+            . ' failed to convert to the configured frontend domain. The previous sitemap has been kept.';
+
+        update_option(self::FAILURE_NOTICE_OPTION, array(
+            'sources' => $sources,
+            'message' => $message,
+            'time'    => current_time('mysql'),
+        ), false);
+
+        if (class_exists('Metasync_Error_Logger')) {
+            // Reporting a failure must not become a worse failure than the one
+            // being reported. The logger writes to a file under WP_CONTENT_DIR
+            // and can raise for reasons that have nothing to do with the
+            // sitemap; generate_sitemap() only catches Exception, so an Error
+            // from here would escape as a fatal on a path with no admin
+            // present. The option above is already written by this point, which
+            // is the part an operator actually sees.
+            try {
+                Metasync_Error_Logger::log(
+                    Metasync_Error_Logger::CATEGORY_HEADLESS_DELIVERY,
+                    Metasync_Error_Logger::SEVERITY_ERROR,
+                    $message,
+                    array('sources' => $sources)
+                );
+            } catch (Throwable $e) {
+                // Nothing useful left to do: the durable record is stored and
+                // the caller is about to be told the generation failed.
+                return;
+            }
+        }
+    }
+
+    /**
      * Collect all URLs for the sitemap
      *
      * @return array Array of URL data
@@ -838,6 +1399,11 @@ class Metasync_Sitemap_Generator
         global $wpdb;
 
         $urls = [];
+
+        // Reset per run: this is read after collection to decide whether a whole
+        // source failed to convert, so a stale tally from a previous run in the
+        // same request would answer for the wrong collection.
+        $this->conversion_tally = array();
 
         // Load user-configured sitemap settings
         $sitemap_settings = get_option('metasync_sitemap_settings', []);
@@ -918,10 +1484,7 @@ class Metasync_Sitemap_Generator
 
         // Add homepage first
         $home_url = home_url('/');
-        // Same-statement guard: collect_all_urls runs in isolated harnesses
-        // and upgrade windows where the headless classes may not be loadable;
-        // an absent class must mean "not headless".
-        $headless_active = class_exists('Metasync_Headless_Config') && Metasync_Headless_Config::is_active();
+        $headless_active = $this->headless_active();
         $home_loc = $home_url;
         if ($headless_active) {
             $home_loc = Metasync_Headless_Url_Builder::from_wp_url($home_url, '');
@@ -1111,6 +1674,7 @@ class Metasync_Sitemap_Generator
                 $loc = $permalink;
                 if ($headless_active) {
                     $loc = Metasync_Headless_Url_Builder::from_wp_url($permalink, (string) $post->post_type);
+                    $this->tally_conversion('post:' . $post->post_type, $loc === '');
                     if ($loc === '') {
                         continue;
                     }
@@ -1254,6 +1818,7 @@ class Metasync_Sitemap_Generator
                 $loc = $term_link;
                 if ($headless_active) {
                     $loc = Metasync_Headless_Url_Builder::from_wp_url($term_link, '');
+                    $this->tally_conversion('term:' . $taxonomy, $loc === '');
                     if ($loc === '') {
                         continue;
                     }
@@ -1327,7 +1892,8 @@ class Metasync_Sitemap_Generator
      * Build the sitemap XML string in memory using DOMDocument.
      *
      * @param array $urls Array of URL data
-     * @return string XML content
+     * @return string|false XML content, '' when DOMDocument is unavailable, or
+     *                      false if the document could not be serialised
      */
     private function build_sitemap_xml_string($urls)
     {
@@ -1356,7 +1922,8 @@ class Metasync_Sitemap_Generator
      * Build the sitemap index XML string in memory using DOMDocument.
      *
      * @param array $sitemap_files Array of sitemap file info
-     * @return string XML content
+     * @return string|false XML content, '' when DOMDocument is unavailable, or
+     *                      false if the document could not be serialised
      */
     private function build_sitemap_index_xml_string($sitemap_files)
     {
@@ -1910,6 +2477,18 @@ class Metasync_Sitemap_Generator
         $deleted = false;
 
         if ('general' === $type || 'all' === $type) {
+            // The collected entry list is the general sitemap as data; it goes
+            // wherever the general XML goes, so the two can never disagree.
+            delete_transient(self::ENTRIES_TRANSIENT);
+            // And it must not come back on its own: without this marker the
+            // next data read would schedule a rebuild that resurrects the
+            // deleted sitemap as data while the XML stays gone.
+            update_option(self::ENTRIES_DELETED_OPTION, current_time('mysql'), false);
+            // Belt and braces for any rebuild already mid-crawl when the
+            // delete lands: the generation bump vetoes its store even if the
+            // marker write above were to fail.
+            update_option(self::ENTRIES_GENERATION_OPTION, self::entries_generation() + 1, false);
+
             // Delete physical sitemap index
             if (file_exists($this->sitemap_index_path)) {
                 @wp_delete_file($this->sitemap_index_path);
@@ -2334,7 +2913,7 @@ class Metasync_Sitemap_Generator
      */
     public function update_robots_txt_sitemap()
     {
-        if (class_exists('Metasync_Headless_Config') && Metasync_Headless_Config::is_active()) {
+        if ($this->headless_active()) {
             return [
                 'success' => true,
                 'action'  => 'skipped',
@@ -2361,10 +2940,43 @@ class Metasync_Sitemap_Generator
     }
 
     /**
-     * Check if robots.txt contains the correct sitemap URL
+     * Check if robots.txt advertises the sitemap the way this plugin intends
      *
-     * @return bool True if robots.txt has the correct sitemap URL
+     * @return bool True if robots.txt is in the intended state (which under
+     *              headless mode means the sitemap line is absent)
      */
+    public function robots_has_sitemap_url()
+    {
+        // Under headless the plugin deliberately never writes the `Sitemap:`
+        // line (see update_robots_txt_sitemap() above), and retracts one left
+        // over from before the switch — the sitemap XML only exists on this
+        // backend, and the public frontend serves its own robots.txt. Absent is
+        // therefore the correct state, so report it as correct. Falling through
+        // to the content check would report "missing" on every headless site,
+        // permanently and with no action that could ever clear it: the only
+        // remediation, update_robots_txt_sitemap(), returns 'skipped'.
+        //
+        // A line left behind by an earlier non-headless generation is not this
+        // check's problem: retract_stale_robots_sitemap_lines() drops it when
+        // the settings change, and strip_disabled_sitemap_lines() keeps it out
+        // of the served content.
+        if ($this->headless_active()) {
+            return true;
+        }
+
+        // Load the robots.txt class if not already loaded
+        if (!class_exists('Metasync_Robots_Txt')) {
+            $robots_txt_file = plugin_dir_path(dirname(__FILE__)) . 'robots-txt/class-metasync-robots-txt.php';
+            if (file_exists($robots_txt_file)) {
+                require_once $robots_txt_file;
+            } else {
+                return false;
+            }
+        }
+
+        $robots_txt = Metasync_Robots_Txt::get_instance();
+        return $robots_txt->has_sitemap_url($this->sitemap_index_url);
+    }
 
     /**
      * Generate the news sitemap.
@@ -2389,7 +3001,7 @@ class Metasync_Sitemap_Generator
         }
         $this->clear_sitemap_family_stale('news');
 
-        if (!class_exists('Metasync_Headless_Config') || !Metasync_Headless_Config::is_active()) {
+        if (!$this->headless_active()) {
             // Add to robots.txt
             if (!class_exists('Metasync_Robots_Txt')) {
                 $robots_txt_file = plugin_dir_path(dirname(__FILE__)) . 'robots-txt/class-metasync-robots-txt.php';
@@ -2454,7 +3066,7 @@ class Metasync_Sitemap_Generator
             false
         );
 
-        if (!class_exists('Metasync_Headless_Config') || !Metasync_Headless_Config::is_active()) {
+        if (!$this->headless_active()) {
             // Add to robots.txt
             if (!class_exists('Metasync_Robots_Txt')) {
                 $robots_txt_file = plugin_dir_path(dirname(__FILE__)) . 'robots-txt/class-metasync-robots-txt.php';
@@ -2633,6 +3245,16 @@ class Metasync_Sitemap_Generator
             $index = array();
         }
 
+        // The live XML is about to change, so any collected entry list is
+        // about to become a snapshot of the previous catalog. Drop it BEFORE
+        // the swap, not after the option writes below: a fatal between the
+        // swap and a later drop would otherwise leave fresh XML cached
+        // alongside pre-rebuild entries with no pending bust — stale data
+        // served until a TTL lapses. Dropped here, the same crash leaves the
+        // data surface with no answer at all, which is the safe state; the
+        // caller re-stores the fresh list once the commit returns.
+        delete_transient(self::ENTRIES_TRANSIENT);
+
         foreach ($ttl_by_file as $filename => $content) {
             $live_key = $this->virtual_sitemap_cache_key($filename, false);
             $stored = set_transient($live_key, $content, $this->get_sitemap_cache_ttl($filename));
@@ -2663,6 +3285,7 @@ class Metasync_Sitemap_Generator
         $this->clear_rebuild_failure('general');
         $this->staging_commit_succeeded = true;
         $this->discard_staged_sitemaps($filenames);
+
         return true;
     }
 

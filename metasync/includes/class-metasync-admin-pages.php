@@ -520,15 +520,18 @@ class Metasync_Admin_Pages
         $whitelabel_settings = Metasync::get_whitelabel_settings();
 
         $user_password = $whitelabel_settings['settings_password'] ?? '';
+        // String-aware presence check: the literal password "0" is a real
+        // (legacy plaintext) password, not an empty one.
+        $has_settings_password = is_string($user_password) && $user_password !== '';
         $hide_settings_enabled = !empty($whitelabel_settings['hide_settings']);
 
         $protected_tabs = [];
 
-        if (!empty($user_password)) {
+        if ($has_settings_password) {
             $protected_tabs[] = 'whitelabel';
         }
 
-        if ($hide_settings_enabled && !empty($user_password)) {
+        if ($hide_settings_enabled && $has_settings_password) {
             $protected_tabs = ['general', 'whitelabel', 'advanced'];
         }
 
@@ -538,13 +541,15 @@ class Metasync_Admin_Pages
 
         if (in_array($active_tab, $protected_tabs)) {
 
-            $password_protection_enabled = !empty($user_password);
+            $password_protection_enabled = $has_settings_password;
 
             $auth = new Metasync_Auth_Manager('whitelabel', 1800);
             $password_validated = $auth->has_access();
 
             if (isset($_POST['whitelabel_password_submit']) && !$password_validated) { // phpcs:ignore WordPress.Security.NonceVerification.Missing -- read-only access check for a display message
-                $password_error = 'Incorrect password. Please try again.';
+                $password_error = Metasync_Connect_Manager::was_gate_throttled()
+                    ? 'Too many attempts. Please try again later or use the recovery email link.'
+                    : 'Incorrect password. Please try again.';
             }
         }
 
@@ -596,7 +601,10 @@ class Metasync_Admin_Pages
                         <p style="color: var(--dashboard-text-secondary); margin-bottom: 30px; text-align: center;">
                             <?php
                             $plugin_name = Metasync::get_effective_plugin_name('');
-                            if ($hide_settings_enabled && !empty($user_password)) {
+                            // Inside the protected-tab branch a password is
+                            // provably set (the tabs list is empty without
+                            // one), so only the hide-settings flag matters.
+                            if ($hide_settings_enabled) {
                                 printf('Please enter the password to access the %s Settings section.', esc_html($plugin_name));
                             } else {
                                 echo 'Please enter the password to access the Branding section.';
@@ -681,14 +689,14 @@ class Metasync_Admin_Pages
                                 <h2 style="margin: 0;">General Configuration</h2>
                                 <p style="color: var(--dashboard-text-secondary); margin: 5px 0 0 0;">Configure your <?php echo esc_html(Metasync::get_effective_plugin_name()); ?> API, plugin features, caching, and general settings.</p>
                             </div>
-                            <?php if ($hide_settings_enabled && !empty($user_password) && $is_authenticated): ?>
+                            <?php if ($hide_settings_enabled && $has_settings_password && $is_authenticated): ?>
                             <div>
                                 <?php Metasync_Compatibility_Checker::instance()->render_lock_button('general'); ?>
                             </div>
                             <?php endif; ?>
                         </div>
 
-                        <?php if ($hide_settings_enabled && !empty($user_password) && $is_authenticated): ?>
+                        <?php if ($hide_settings_enabled && $has_settings_password && $is_authenticated): ?>
                         <div style="background: #d4edda; border: 1px solid #c3e6cb; color: #155724; padding: 12px; border-radius: 4px; margin-bottom: 20px;">
                             <strong>✅ Access Granted:</strong> You have successfully authenticated and can now modify settings.
                         </div>
@@ -721,7 +729,8 @@ class Metasync_Admin_Pages
                     } elseif ($active_tab == 'whitelabel') {
                         $whitelabel_settings = Metasync::get_whitelabel_settings();
                         $user_password = $whitelabel_settings['settings_password'] ?? '';
-                        $password_protection_enabled = !empty($user_password);
+                        $has_settings_password = is_string($user_password) && $user_password !== '';
+                        $password_protection_enabled = $has_settings_password;
                 ?>
                     <div class="dashboard-card">
                         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
@@ -1086,6 +1095,19 @@ class Metasync_Admin_Pages
                         });
 
                         function hasPassword() {
+                            // The stored password is never prefilled (only its
+                            // one-way hash exists at rest), so treat a stored
+                            // password reported by the server as "set" as well
+                            // as a newly typed value.
+                            var storedPassword = <?php
+                                $has_password = isset(Metasync::get_whitelabel_settings()['settings_password'])
+                                    && is_string(Metasync::get_whitelabel_settings()['settings_password'])
+                                    && Metasync::get_whitelabel_settings()['settings_password'] !== '';
+                                echo $has_password ? 'true' : 'false';
+                            ?>;
+                            if (storedPassword) {
+                                return true;
+                            }
                             var passwordField = $('input[name="<?php echo esc_attr(Metasync_Admin::option_key); ?>[whitelabel][settings_password]"]');
                             var passwordValue = passwordField.val();
                             return passwordValue && passwordValue.length > 0;
@@ -1149,27 +1171,13 @@ class Metasync_Admin_Pages
                             }, 0);
                         });
 
-                        passwordField.on('keydown', function(e) {
-                            var currentValue = $(this).val();
-
-                            if (hideSettingsCheckbox.is(':checked') &&
-                                (currentValue.length <= 1 || !currentValue) &&
-                                (e.keyCode === 8 || e.keyCode === 46)) {
-
-                                e.preventDefault();
-                                e.stopImmediatePropagation();
-
-                                if (!isShowingModal) {
-                                    showModal(
-                                        '&#9888;',
-                                        'Cannot Remove Password',
-                                        'You cannot remove the <strong>White Label Settings Password</strong> while "Hide Settings" is enabled.<br><br>Please uncheck <strong>"Hide Settings"</strong> first if you want to remove the password.'
-                                    );
-                                }
-
-                                return false;
-                            }
-                        });
+                        // NOTE: the old keydown guard that blocked clearing
+                        // the password while Hide Settings is enabled was
+                        // removed: the field is never prefilled (only a
+                        // one-way hash exists at rest), so an empty submit
+                        // already means "keep the current password" and the
+                        // server enforces the Hide-Settings-requires-a-
+                        // password rule on every save.
 
                         $(document).on('metasync_settings_saved', function() {
                         });
@@ -1197,14 +1205,14 @@ class Metasync_Admin_Pages
                                 <h2 style="margin: 0;">🧰 Advanced Settings</h2>
                                 <p style="color: var(--dashboard-text-secondary); margin: 5px 0 0 0;">Technical utilities for troubleshooting and connectivity checks.</p>
                             </div>
-                            <?php if ($hide_settings_enabled && !empty($user_password) && $is_authenticated): ?>
+                            <?php if ($hide_settings_enabled && $has_settings_password && $is_authenticated): ?>
                             <div>
                                 <?php Metasync_Compatibility_Checker::instance()->render_lock_button('advanced'); ?>
                             </div>
                             <?php endif; ?>
                         </div>
 
-                        <?php if ($hide_settings_enabled && !empty($user_password) && $is_authenticated): ?>
+                        <?php if ($hide_settings_enabled && $has_settings_password && $is_authenticated): ?>
                         <div style="background: rgba(212, 237, 218, 0.2); border: 1px solid rgba(195, 230, 203, 0.5); color: var(--dashboard-success, #10b981); padding: 12px; border-radius: 8px; margin-bottom: 20px;">
                             <strong>✅ Access Granted:</strong> You have successfully authenticated and can now modify settings.
                         </div>

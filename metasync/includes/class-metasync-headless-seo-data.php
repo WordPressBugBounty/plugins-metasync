@@ -119,6 +119,63 @@ class Metasync_Headless_Seo_Data
         return $this->values;
     }
 
+    /**
+     * The public delivery shape shared by every transport.
+     *
+     * The 18 render-facing fields, under the camelCase names the WPGraphQL
+     * `metasyncSeo` field exposes, so a frontend consuming this over REST and
+     * one consuming it over GraphQL see the same object — and so the exposed
+     * set has exactly one definition. It lives on the payload object rather
+     * than in any transport because the transports must not be able to drift
+     * apart: a field added here appears on both surfaces or neither.
+     *
+     * `object_type`, `object_id` and `object_sub_type` are deliberately absent.
+     * They are internal diagnostics, and the delivery surfaces are anonymously
+     * readable; the mapping below is written out by hand so a field added to
+     * fields() cannot silently become part of a public surface by accident.
+     *
+     * `schema` is the JSON-LD graph serialised for a script tag — null rather
+     * than "[]" when empty, so a consumer testing truthiness before writing the
+     * tag does not have to know that an empty JSON array means "nothing to
+     * render".
+     *
+     * @return array<string,string|null>
+     */
+    public function to_delivery_shape()
+    {
+        $schema = $this->get_schema();
+
+        # wp_json_encode returns false rather than throwing when the graph
+        # carries malformed UTF-8; null keeps the declared string-or-null
+        # contract true on every transport.
+        $schema_json = $schema === array() ? null : wp_json_encode($schema);
+
+        return array(
+            'title'              => $this->get_title(),
+            'description'        => $this->get_description(),
+            'keywords'           => $this->get_keywords(),
+            'canonical'          => $this->get_canonical(),
+            'robots'             => $this->get_robots(),
+
+            'ogTitle'            => $this->get_og_title(),
+            'ogDescription'      => $this->get_og_description(),
+            'ogImage'            => $this->get_og_image(),
+            'ogUrl'              => $this->get_og_url(),
+            'ogType'             => (string) $this->get('og_type'),
+            'ogSiteName'         => (string) $this->get('og_site_name'),
+            'ogLocale'           => (string) $this->get('og_locale'),
+
+            'twitterCard'        => (string) $this->get('twitter_card'),
+            'twitterTitle'       => $this->get_twitter_title(),
+            'twitterDescription' => $this->get_twitter_description(),
+            'twitterImage'       => $this->get_twitter_image(),
+
+            'schema'             => $schema_json === false ? null : $schema_json,
+
+            'publicUrl'          => $this->get_public_url(),
+        );
+    }
+
     /* -----------------------------------------------------------------
      *  Named getters. Thin readers over already-resolved state — none of
      *  them consults post meta or re-runs a fallback chain.

@@ -308,7 +308,7 @@ class Metasync_Redirection_Importer
             }
             $args['url_redirect_to'] = $target_url;
 
-            if (!in_array($http_code, [410, 451]) && $this->get_redirection_helper()->validate_no_loop($redirect->url, $target_url) !== null) {
+            if (!in_array($http_code, [410, 451]) && $this->get_redirection_helper()->validate_no_loop($redirect->url, $target_url, $pattern_type, $regex_pattern) !== null) {
                 $loop_skipped++;
                 continue;
             }
@@ -551,7 +551,7 @@ class Metasync_Redirection_Importer
             }
             $args['url_redirect_to'] = $target;
 
-            if (!in_array(intval($type), [410, 451]) && $this->get_redirection_helper()->validate_no_loop($origin, $target) !== null) {
+            if (!in_array(intval($type), [410, 451]) && $this->get_redirection_helper()->validate_no_loop($origin, $target, $pattern_type, $regex_pattern) !== null) {
                 return 'loop_skipped';
             }
 
@@ -637,7 +637,7 @@ class Metasync_Redirection_Importer
             }
             $args['url_redirect_to'] = $target;
 
-            if (!in_array(intval($type), [410, 451]) && $this->get_redirection_helper()->validate_no_loop($origin, $target) !== null) {
+            if (!in_array(intval($type), [410, 451]) && $this->get_redirection_helper()->validate_no_loop($origin, $target, $pattern_type, $regex_pattern) !== null) {
                 return 'loop_skipped';
             }
 
@@ -827,8 +827,13 @@ class Metasync_Redirection_Importer
                 $args['url_redirect_to'] = $target_url;
 
                 if (!in_array($http_code, [410, 451])) {
-                    foreach (array_keys($sources) as $loop_source) {
-                        if ($this->get_redirection_helper()->validate_no_loop($loop_source, $target_url) !== null) {
+                    foreach ($sources as $loop_source => $loop_type) {
+                        // Per-source match type, with the row-level fallback the
+                        // matcher itself applies.
+                        $loop_pattern_type = in_array((string) $loop_type, ['exact', 'contain', 'start', 'end', 'wildcard', 'regex'], true)
+                            ? (string) $loop_type
+                            : $pattern_type;
+                        if ($this->get_redirection_helper()->validate_no_loop($loop_source, $target_url, $loop_pattern_type, $regex_pattern) !== null) {
                             $loop_skipped++;
                             continue 2;
                         }
@@ -971,7 +976,7 @@ class Metasync_Redirection_Importer
             }
             $args['url_redirect_to'] = $target_url;
 
-            if (!in_array($http_code, [410, 451]) && $this->get_redirection_helper()->validate_no_loop($redirect->source_url, $target_url) !== null) {
+            if (!in_array($http_code, [410, 451]) && $this->get_redirection_helper()->validate_no_loop($redirect->source_url, $target_url, $pattern_type, $regex_pattern) !== null) {
                 $loop_skipped++;
                 continue;
             }
@@ -1058,7 +1063,7 @@ class Metasync_Redirection_Importer
             }
             $args['url_redirect_to'] = $new_url;
 
-            if ($this->get_redirection_helper()->validate_no_loop($old_url, $new_url) !== null) {
+            if ($this->get_redirection_helper()->validate_no_loop($old_url, $new_url, 'exact', null) !== null) {
                 $loop_skipped++;
                 continue;
             }
@@ -1337,7 +1342,7 @@ class Metasync_Redirection_Importer
             }
             $args['url_redirect_to'] = $target;
 
-            if (!in_array($http_code, [410, 451], true) && $this->get_redirection_helper()->validate_no_loop($source, $target) !== null) {
+            if (!in_array($http_code, [410, 451], true) && $this->get_redirection_helper()->validate_no_loop($source, $target, 'exact', null) !== null) {
                 $loop_skipped++;
                 continue;
             }

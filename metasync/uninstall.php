@@ -38,7 +38,17 @@ if ( ! defined( 'METASYNC_POSTHOG_API_KEY' ) ) {
 	define( 'METASYNC_POSTHOG_API_KEY', getenv('METASYNC_POSTHOG_API_KEY') !== false ? getenv('METASYNC_POSTHOG_API_KEY') : 'phc_ntSayCJE7Ad9eBHRG6ygBaY4BJMa8rFjXcXESun9ftkh' ); // gitleaks:allow -- public write-only PostHog project key
 }
 require_once plugin_dir_path( __FILE__ ) . 'includes/class-metasync-posthog.php';
-Metasync_PostHog::get_instance()->track( 'plugin_uninstalled', array() );
+$metasync_ph_activated = (int) get_option( 'metasync_activated_at', 0 );
+Metasync_PostHog::get_instance()->track(
+	'plugin_uninstalled',
+	array(
+		// -1 = activation timestamp never recorded (pre-2.7 install).
+		'days_since_activation' => $metasync_ph_activated > 0 ? max( 0, (int) floor( ( time() - $metasync_ph_activated ) / DAY_IN_SECONDS ) ) : -1,
+		'was_connected'         => (bool) get_option( 'metasync_last_known_connection_state', false ),
+		'seo_plugin'            => Metasync_PostHog::active_seo_plugin(),
+	)
+);
+unset( $metasync_ph_activated );
 
 /**
  * Remove plugin data for the current site.

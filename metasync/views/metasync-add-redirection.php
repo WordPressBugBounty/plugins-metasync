@@ -310,6 +310,27 @@ p.description {
                     </div>
                 </details>
 
+                <!-- Contains -->
+                <details class="tip-item" style="margin-bottom: 15px; padding: 10px; background: rgba(245, 158, 11, 0.1); border-left: 3px solid #f59e0b; border-radius: 4px;">
+                    <summary style="cursor: pointer; font-weight: 600; color: var(--dashboard-text-primary); padding: 5px;">
+                        <span class="dashicons dashicons-search" style="color: #f59e0b;"></span> Contains
+                    </summary>
+                    <div style="margin-top: 10px; padding-left: 20px; color: var(--dashboard-text-secondary);">
+                        <p><strong>Use when:</strong> You want to redirect any path containing a specific slash-prefixed path segment anywhere in the URL path.</p>
+                        <div style="background: var(--dashboard-card-hover); padding: 10px; border-radius: 4px; margin: 10px 0;">
+                            <strong>Example - Product URL Migration:</strong><br>
+                            <code>From: /old-product</code><br>
+                            <code>To: /products/</code><br>
+                            <code>Pattern: Contains</code>
+                        </div>
+                        <p><strong>Matches:</strong><br>
+                        ✅ <code>yoursite.com/shop/old-product</code><br>
+                        ✅ <code>yoursite.com/archive/old-product/details</code></p>
+                        <p><strong>Doesn't match:</strong> ❌ <code>yoursite.com/shop/new-product</code></p>
+                        <p><strong>Note:</strong> Enter a path beginning with <code>/</code>. Contains matching is case-insensitive, checks the normalized path only (not the host or query string), and sends every matching URL to the same destination.</p>
+                    </div>
+                </details>
+
                 <!-- Ends With -->
                 <details class="tip-item" style="margin-bottom: 15px; padding: 10px; background: rgba(139, 92, 246, 0.1); border-left: 3px solid #8b5cf6; border-radius: 4px;">
                     <summary style="cursor: pointer; font-weight: 600; color: var(--dashboard-text-primary); padding: 5px;">
@@ -556,6 +577,7 @@ p.description {
 
                 $search_type = [
                     ['name' => 'Exact Match', 'value' => 'exact'],
+                    ['name' => 'Contains', 'value' => 'contain'],
                     ['name' => 'Starts With', 'value' => 'start'],
                     ['name' => 'Ends With', 'value' => 'end'],
                     ['name' => 'Wildcard (*)', 'value' => 'wildcard'],

@@ -44,6 +44,7 @@ require_once plugin_dir_path( __FILE__ ) . '/Otto_html_class.php';
 require_once plugin_dir_path( __FILE__ ) . '/Otto_pixel_class.php';
 require_once plugin_dir_path( __FILE__ ) . '/metasync-otto-seo-functions.php';
 require_once plugin_dir_path( __FILE__ ) . '/class-metasync-otto-transient-cache.php';
+require_once plugin_dir_path( __FILE__ ) . '/class-metasync-otto-analytics.php';
 require_once plugin_dir_path( __FILE__ ) . '/class-metasync-otto-job-status.php';
 require_once plugin_dir_path( __FILE__ ) . '/class-metasync-otto-purge-fingerprint.php';
 require_once plugin_dir_path( __FILE__ ) . '/class-metasync-otto-webhook-audit.php';
@@ -119,6 +120,12 @@ add_action('wp_head', function(){
     // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- meta tag assembled on the line above with esc_attr() on every interpolated value
     echo $otto_tag;
 }, 1); # Priority 1 to output early in head
+
+# OTTO Visitor Analytics loader tag: on every front-end page when the site has
+# analytics on, whether or not OTTO changes the page. Priority 2 keeps it right
+# after the OTTO meta tag, early in <head>.
+add_action('wp_head', ['Metasync_Otto_Analytics', 'print_tag'], 2);
+Metasync_Otto_Analytics::register_optimizer_exclusions();
 
 /**
  * Scheduling seam for the OTTO pipeline.
@@ -2716,14 +2723,29 @@ function metasync_log_sync_history($data) {
         // Classes are now autoloaded, no need for manual require
         $sync_db = new Metasync_Sync_History_Database();
 
-        // Minimal duplicate prevention within short time window
+        // Minimal duplicate prevention within short time window.
+        // created_at is stored in site-local time (current_time('mysql') in
+        // Metasync_Sync_History_Database::add()), so the cutoff must be built
+        // on the same clock: current_time('timestamp') carries the site's UTC
+        // offset, while time() (UTC) made the window last for hours east of
+        // UTC and never fire west of it. url belongs to the key too: a batch
+        // applying the same change to several pages must log one row per page.
+        // A null url normalizes to the empty string so the guard probes and
+        // the write path store the same value (a stored SQL NULL would never
+        // match the '' probe and dedup would silently stop for that row).
+        if (isset($data['title']) && isset($data['source'])) {
+            if (array_key_exists('url', $data) && $data['url'] === null) {
+                $data['url'] = '';
+            }
+        }
         if (!empty($data['title']) && !empty($data['source'])) {
             global $wpdb;
             $recent = $wpdb->get_var($wpdb->prepare( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- sync-history duplicate guard over the plugin custom table — write-path freshness required
-                "SELECT COUNT(*) FROM `{$wpdb->prefix}metasync_sync_history` WHERE title = %s AND source = %s AND created_at >= %s",
+                "SELECT COUNT(*) FROM `{$wpdb->prefix}metasync_sync_history` WHERE title = %s AND source = %s AND url = %s AND created_at >= %s",
                 $data['title'],
                 $data['source'],
-                gmdate('Y-m-d H:i:s', time() - 60)
+                isset($data['url']) ? (string) $data['url'] : '',
+                gmdate('Y-m-d H:i:s', current_time('timestamp') - 60)
             ));
             if ((int)$recent > 0) {
                 return; // skip duplicate log within 60 seconds

@@ -207,7 +207,7 @@ class Metasync_Admin
         // Display LLMs.txt cross-plugin conflict notice
         add_action('admin_notices', array($this, 'display_llms_txt_conflict_notice'));
 
-        // Invite administrators to share product feedback once per plugin release.
+        // Invite administrators to share product feedback once per calendar month.
         add_action('admin_notices', array($this, 'display_feature_feedback_notice'));
 
         // Add custom column for HTML-converted pages
@@ -339,6 +339,7 @@ class Metasync_Admin
         # Add AJAX handlers for MCP client keys (AI Agents page)
         add_action('wp_ajax_metasync_create_mcp_key', array($this, 'ajax_create_mcp_key'));
         add_action('wp_ajax_metasync_revoke_mcp_key', array($this, 'ajax_revoke_mcp_key'));
+        add_action('wp_ajax_metasync_track_mcp_ui', array($this, 'ajax_track_mcp_ui'));
 
         # Add AJAX handler for external data import
         add_action('wp_ajax_metasync_import_external_data', array($this, 'ajax_import_external_data'));
@@ -1248,6 +1249,13 @@ class Metasync_Admin
                 'exportNonce'      => wp_create_nonce('metasync_export_whitelabel'),
                 'ajaxUrl'          => admin_url('admin-ajax.php'),
                 'logoutNonceField' => wp_nonce_field('whitelabel_logout_nonce', 'whitelabel_logout_nonce', true, false),
+                // Only a one-way hash of the settings password exists at rest,
+                // so the form field is never prefilled; the client-side
+                // validations read this flag instead of the field's value.
+                // String-aware so the literal password "0" counts as set.
+                'hasSettingsPassword' => isset(Metasync::get_whitelabel_settings()['settings_password'])
+                    && is_string(Metasync::get_whitelabel_settings()['settings_password'])
+                    && Metasync::get_whitelabel_settings()['settings_password'] !== '',
             ));
         }
 
@@ -3734,6 +3742,82 @@ class Metasync_Admin
             'video_thumbnail_meta_keys' => '',
         ]);
 
+        // A generation abandoned by the lazy regenerate-on-request path
+        // records its reason in an option (record_generation_failure()).
+        // There is no admin present when it happens — a crawler triggers the
+        // regeneration — so this page is the reader that surfaces it. The
+        // option is cleared by the next successful generation.
+        if (class_exists('Metasync_Sitemap_Generator')) {
+            $generation_failure = get_option(Metasync_Sitemap_Generator::FAILURE_NOTICE_OPTION, null);
+            if (is_array($generation_failure) && !empty($generation_failure['message'])) {
+                echo '<div class="notice notice-error"><p><strong>'
+                    . esc_html__('Sitemap generation problem', 'metasync')
+                    . '</strong> — '
+                    . esc_html($generation_failure['message'])
+                    . (!empty($generation_failure['time'])
+                        ? ' ' . sprintf(
+                            /* translators: %s: date and time of the failure */
+                            esc_html__('(recorded %s — the previous sitemap is still being served)', 'metasync'),
+                            esc_html($generation_failure['time'])
+                        )
+                        : '')
+                    . '</p></div>';
+            }
+
+            // The deferred GraphQL-sitemap rebuild runs on cron with no
+            // admin watching; when it fails (exception, empty collection,
+            // refused sources, failed write) the data surface quietly stays
+            // null. This is the reader that says so. Cleared by the next
+            // successful rebuild.
+            $rebuild_status = get_option(Metasync_Sitemap_Generator::ENTRIES_REBUILD_STATUS_OPTION, null);
+            if (is_array($rebuild_status) && !empty($rebuild_status['outcome'])) {
+                echo '<div class="notice notice-warning"><p><strong>'
+                    . esc_html__('Headless sitemap data', 'metasync')
+                    . '</strong> — '
+                    . esc_html(sprintf(
+                        /* translators: %s: machine-readable failure reason */
+                        __('the GraphQL sitemap data could not be rebuilt (%s). It will retry on the next request.', 'metasync'),
+                        $rebuild_status['outcome']
+                    ))
+                    . (!empty($rebuild_status['at'])
+                        ? ' ' . sprintf(
+                            /* translators: %s: date and time of the failure */
+                            esc_html__('(recorded %s)', 'metasync'),
+                            esc_html($rebuild_status['at'])
+                        )
+                        : '')
+                    . '</p></div>';
+            }
+
+            // Headless discoverability: the GraphQL sitemap surface is invisible
+            // unless this page points at it. Keep the guide concise and gated on
+            // the same conditions that register the field.
+            if (class_exists('Metasync_Headless_Config')
+                && Metasync_Headless_Config::is_enabled()
+                && function_exists('register_graphql_field')
+                && $sitemap_generator->is_sitemap_enabled()) {
+                echo '<div class="notice notice-info metasync-headless-sitemap-notice">'
+                    . '<p><strong>'
+                    . esc_html__('Headless sitemap integration', 'metasync')
+                    . '</strong></p>'
+                    . '<p>'
+                    . esc_html__('Headless mode is active. Your frontend can query the sitemap through WPGraphQL using the metasyncSitemap field. The response contains the complete URL list, with last-modified dates, using frontend-domain URLs.', 'metasync')
+                    . '</p>'
+                    . '<details style="margin:8px 0 4px 0;">'
+                    . '<summary style="cursor:pointer; font-weight:600;">'
+                    . esc_html__('View integration details', 'metasync')
+                    . '</summary>'
+                    . '<p style="margin:10px 0 4px 0;">'
+                    . esc_html__('Send this query to your site’s GraphQL endpoint:', 'metasync')
+                    . ' <code>…/graphql</code></p>'
+                    . '<pre style="background:#f6f7f7; border:1px solid #dcdcde; border-radius:3px; padding:10px 12px; margin:6px 0 10px; overflow:auto;"><code>{ metasyncSitemap { loc lastmod } }</code></pre>'
+                    . '<p style="margin:4px 0 2px 0;">'
+                    . '<strong>' . esc_html__('Important:', 'metasync') . '</strong> '
+                    . esc_html__('A null response means the sitemap data is temporarily unavailable. Keep the frontend’s last known copy and do not replace it with an empty sitemap.', 'metasync')
+                    . '</p></details></div>';
+            }
+        }
+
         // Load view
         require_once plugin_dir_path(dirname(__FILE__)) . 'views/metasync-xml-sitemap.php';
     }
@@ -4487,14 +4571,35 @@ class Metasync_Admin
             ? wp_unslash($_POST['expiry_days'])
             : null;
 
+        $before_count = count(Metasync_MCP_Keys::get_all_keys());
         $created = Metasync_MCP_Keys::create_key($name, $access, $expiry, get_current_user_id(), $custom_days);
 
+        // Enum-only properties: the key name, token, mask and ID never leave the site.
+        $track_access = in_array($access, [Metasync_MCP_Keys::ACCESS_READ, Metasync_MCP_Keys::ACCESS_FULL], true) ? $access : 'invalid';
+        $track_expiry = in_array($expiry, ['15', '30', '90', '365', 'custom'], true) ? $expiry : 'invalid';
+
         if (is_wp_error($created)) {
+            $error_code = $created->get_error_code();
+            Metasync_PostHog::feature_once('mcp_key_create_failed', array(
+                'error_code' => in_array($error_code, ['mcp_key_invalid_name', 'mcp_key_invalid_expiry', 'mcp_key_invalid_owner', 'mcp_key_storage_failed'], true) ? $error_code : 'other',
+                'access_level' => $track_access,
+                'expiry_choice' => $track_expiry,
+            ), (string) $error_code, HOUR_IN_SECONDS);
             $status = is_array($created->get_error_data()) && isset($created->get_error_data()['status'])
                 ? $created->get_error_data()['status']
                 : 400;
             wp_send_json_error(['message' => $created->get_error_message()], $status);
         }
+
+        $expiry_days = Metasync_MCP_Keys::expiry_choice_to_days($expiry, $custom_days);
+        Metasync_PostHog::feature('mcp_key_created', array(
+            'access_level' => $track_access,
+            'expiry_choice' => $track_expiry,
+            'expiry_days' => is_int($expiry_days) ? $expiry_days : 0,
+            'is_first_key' => $before_count === 0,
+            'keys_total' => $before_count + 1,
+            'is_https' => is_ssl(),
+        ));
 
         wp_send_json_success([
             'id'      => $created['id'],
@@ -4522,11 +4627,62 @@ class Metasync_Admin
             wp_send_json_error(['message' => 'Invalid key ID.']);
         }
 
+        $row = Metasync_MCP_Keys::get_key($id);
+
         if (!Metasync_MCP_Keys::revoke_key($id)) {
             wp_send_json_error(['message' => 'Could not revoke the key.'], 500);
         }
 
+        // Only a row that existed and was still active counts as a revoke.
+        if ($row && $row->status !== 'revoked') {
+            $created_ts = strtotime($row->created_at . ' UTC');
+            Metasync_PostHog::feature('mcp_key_revoked', array(
+                'access_level' => $row->access_level === Metasync_MCP_Keys::ACCESS_FULL ? 'full' : 'read',
+                'key_age_days' => $created_ts ? max(0, (int) floor((time() - $created_ts) / DAY_IN_SECONDS)) : 0,
+                'never_used' => empty($row->last_used_at) || $row->last_used_at === '0000-00-00 00:00:00',
+                'was_expired' => Metasync_MCP_Keys::is_expired_row($row),
+            ));
+        }
+
         wp_send_json_success(['message' => 'Key revoked.']);
+    }
+
+    /**
+     * AJAX: record a client-side step on the AI Agents page (copy, client tab,
+     * reveal closed). Enum values only; nothing the user typed is accepted.
+     */
+    public function ajax_track_mcp_ui()
+    {
+        check_ajax_referer('metasync_mcp_keys', 'nonce');
+
+        if (!$this->user_can_manage_mcp_keys()) {
+            wp_send_json_error(['message' => 'Insufficient permissions.'], 403);
+        }
+
+        $step = isset($_POST['step']) ? sanitize_key(wp_unslash($_POST['step'])) : '';
+        $value = isset($_POST['value']) ? sanitize_key(wp_unslash($_POST['value'])) : '';
+        $session = isset($_POST['session']) ? sanitize_key(wp_unslash($_POST['session'])) : '';
+
+        $targets = ['endpoint', 'key', 'snippet_claude_code', 'snippet_cursor', 'other_url', 'other_header_name', 'other_header_value'];
+        $clients = ['claude_code', 'cursor', 'other'];
+        // Server-side identity only: a caller-chosen session must not widen the window.
+        $dedupe_base = 'u' . get_current_user_id();
+
+        if ($step === 'copy' && in_array($value, $targets, true)) {
+            Metasync_PostHog::feature_once('mcp_key_copied', array('target' => $value), $dedupe_base . '|' . $value, 15 * MINUTE_IN_SECONDS);
+        } elseif ($step === 'client' && in_array($value, $clients, true)) {
+            Metasync_PostHog::feature_once('mcp_client_selected', array('client' => $value), $dedupe_base . '|' . $value, 15 * MINUTE_IN_SECONDS);
+        } elseif ($step === 'done') {
+            $flags = array_filter(explode('-', $value));
+            Metasync_PostHog::feature_once('mcp_key_reveal_closed', array(
+                'copied_key' => in_array('key', $flags, true),
+                'copied_snippet' => in_array('snippet', $flags, true),
+            ), $dedupe_base, 15 * MINUTE_IN_SECONDS);
+        } else {
+            wp_send_json_error(['message' => 'Unknown step.'], 400);
+        }
+
+        wp_send_json_success();
     }
 
     /**
@@ -5529,7 +5685,7 @@ class Metasync_Admin
     }
 
     /**
-     * Display a one-time product feedback invitation for each plugin release.
+     * Display a one-time product feedback invitation for each calendar month.
      */
     public function display_feature_feedback_notice() {
         if (!is_admin()
@@ -5548,11 +5704,11 @@ class Metasync_Admin
             return;
         }
 
+        $month = self::get_feedback_notice_month();
+        $user_id = get_current_user_id();
+        $month_meta_key = 'metasync_feedback_notice_seen_month';
         $version = defined('METASYNC_VERSION') ? METASYNC_VERSION : $this->version;
-        $meta_key = 'metasync_feedback_notice_dismissed_version';
-        if ((string) get_user_meta(get_current_user_id(), $meta_key, true) === (string) $version) {
-            return;
-        }
+        $legacy_meta_key = 'metasync_feedback_notice_dismissed_version';
 
         if (isset($_GET['metasync_dismiss_feedback_notice'], $_GET['_wpnonce'])
             && wp_verify_nonce(
@@ -5560,9 +5716,26 @@ class Metasync_Admin
                 'metasync_dismiss_feedback_notice'
             )
         ) {
-            update_user_meta(get_current_user_id(), $meta_key, $version);
+            update_user_meta($user_id, $month_meta_key, $month);
+            delete_user_meta($user_id, $legacy_meta_key);
             return;
         }
+
+        if ((string) get_user_meta($user_id, $month_meta_key, true) === $month) {
+            return;
+        }
+
+        // Migrate a dismissal recorded by the release-based behavior. It only
+        // suppresses the notice for the current month, then is discarded.
+        if ((string) get_user_meta($user_id, $legacy_meta_key, true) === (string) $version) {
+            update_user_meta($user_id, $month_meta_key, $month);
+            delete_user_meta($user_id, $legacy_meta_key);
+            return;
+        }
+
+        // Count the notice as seen when it is rendered, not only when it is
+        // dismissed, so page navigation cannot show it repeatedly this month.
+        update_user_meta($user_id, $month_meta_key, $month);
 
         $feedback_url = admin_url('admin.php?page=' . self::$page_slug . '-report-issue');
         $plugin_name = Metasync::get_effective_plugin_name();
@@ -5584,6 +5757,15 @@ class Metasync_Admin
             esc_url($dismiss_url),
             esc_html__('Dismiss this notice', 'metasync')
         );
+    }
+
+    /**
+     * Return the current WordPress-local calendar month for feedback throttling.
+     *
+     * @return string Current month in Y-m format.
+     */
+    private static function get_feedback_notice_month() {
+        return function_exists('current_time') ? current_time('Y-m') : gmdate('Y-m');
     }
 
     /**
@@ -6247,6 +6429,17 @@ class Metasync_Admin
 
         $this->execute_db_cleanup();
 
+        $tasks_enabled = 0;
+        foreach ($task_keys as $task_key) {
+            if (!empty($to_save[$task_key])) {
+                $tasks_enabled++;
+            }
+        }
+        Metasync_PostHog::feature('db_cleanup_run', array(
+            'tasks_enabled' => $tasks_enabled,
+            'scheduled_enabled' => !empty($to_save['enabled']),
+        ));
+
         $settings        = $this->get_db_cleanup_settings();
         $stats           = $settings['last_run_stats'];
         $timestamp_label = date_i18n(
@@ -6633,6 +6826,19 @@ class Metasync_Admin
                 ];
             }
         }
+
+        // Counts only: URLs and API responses never leave the site.
+        $failed_urls = 0;
+        foreach ($result_data as $entry) {
+            if (is_object($entry) && isset($entry->error)) {
+                $failed_urls++;
+            }
+        }
+        Metasync_PostHog::feature('google_indexing_submitted', array(
+            'action' => in_array($action, array('update', 'delete', 'status'), true) ? $action : 'other',
+            'url_count' => min(100, count($result_data)),
+            'failed_count' => min(100, $failed_urls),
+        ));
 
         // For single URL, unwrap from the batch format (matches old behavior)
         if (count($result_data) === 1) {

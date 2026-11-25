@@ -127,7 +127,7 @@ class Metasync_Headless_Seo_Surface
         $payload = new Metasync_Headless_Seo_Data(array(
             'title'               => $title,
             'description'         => $description,
-            'keywords'            => self::resolve_keywords($meta),
+            'keywords'            => self::resolve_keywords($meta, $post),
             'canonical'           => $canonical,
             'robots'              => self::resolve_robots($meta),
 
@@ -281,7 +281,7 @@ class Metasync_Headless_Seo_Surface
         $payload = new Metasync_Headless_Seo_Data(array(
             'title'               => $title,
             'description'         => $description,
-            'keywords'            => self::resolve_keywords($meta),
+            'keywords'            => self::resolve_term_keywords($meta),
             'canonical'           => $canonical,
             'robots'              => self::resolve_term_robots($meta, $yoast),
 
@@ -686,7 +686,7 @@ class Metasync_Headless_Seo_Surface
         return new Metasync_Headless_Seo_Data(array(
             'title'               => $title,
             'description'         => $description,
-            'keywords'            => self::resolve_keywords($meta),
+            'keywords'            => self::resolve_keywords($meta, $page),
             'canonical'           => $canonical,
             'robots'              => self::resolve_robots($meta),
 
@@ -1770,11 +1770,16 @@ class Metasync_Headless_Seo_Surface
     }
 
     /**
-     * SEO title: override -> OTTO -> imported -> Yoast -> the post title.
+     * SEO title: the stored MetaSync/OTTO tiers in precedence order, then
+     * Yoast, then the post title.
      *
-     * `_metasync_otto_title` ranks above `_metasync_metatitle` to mirror the
-     * shared chain in Metasync_Seo_Precedence: staging is the fresh OTTO value,
-     * the persisted key can go stale when OTTO persistence is off.
+     * The order of the stored MetaSync/OTTO tiers is not decided here — it is
+     * Metasync_Seo_Precedence's, so the global "SEO Meta Priority" setting
+     * (which demotes the customer's value below OTTO's on request) and the
+     * per-post "Disable OTTO" toggle apply to the headless payload exactly as
+     * they apply to WP-side rendering. Keywords follow the same shared order
+     * for their field; the OG/Twitter resolvers use the shared social chains
+     * (stand-down aware, never demoted). See precedence_keys().
      *
      * @param array   $meta Raw post meta.
      * @param WP_Post $post
@@ -1782,12 +1787,7 @@ class Metasync_Headless_Seo_Surface
      */
     private static function resolve_title($meta, $post)
     {
-        $resolved = self::first($meta, array(
-            '_metasync_seo_title',
-            '_metasync_otto_title',
-            '_metasync_metatitle',
-            '_metasync_imported_seo_title',
-        ));
+        $resolved = self::first($meta, self::precedence_keys(Metasync_Seo_Precedence::FIELD_TITLE, $post));
 
         if ($resolved === '') {
             $resolved = self::yoast_value($meta, '_yoast_wpseo_title', $post);
@@ -1797,7 +1797,14 @@ class Metasync_Headless_Seo_Surface
     }
 
     /**
-     * Meta description: override -> OTTO -> imported -> Yoast -> a trimmed excerpt.
+     * Meta description: the stored MetaSync/OTTO tiers in precedence order,
+     * then Yoast, then a trimmed excerpt.
+     *
+     * Same shared order as resolve_title(): Metasync_Seo_Precedence owns which
+     * stored tier wins — the global priority setting and the OTTO toggle both
+     * included — so for title, description and keywords a headless frontend
+     * sees the tier order the rendered page resolves through. The OG/Twitter
+     * fields use the shared social chains (stand-down aware, never demoted).
      *
      * @param array   $meta Raw post meta.
      * @param WP_Post $post
@@ -1805,12 +1812,7 @@ class Metasync_Headless_Seo_Surface
      */
     private static function resolve_description($meta, $post)
     {
-        $resolved = self::first($meta, array(
-            '_metasync_seo_desc',
-            '_metasync_otto_description',
-            '_metasync_metadesc',
-            '_metasync_imported_seo_desc',
-        ));
+        $resolved = self::first($meta, self::precedence_keys(Metasync_Seo_Precedence::FIELD_DESCRIPTION, $post));
 
         if ($resolved === '') {
             $resolved = self::yoast_value($meta, '_yoast_wpseo_metadesc', $post);
@@ -1820,16 +1822,55 @@ class Metasync_Headless_Seo_Surface
     }
 
     /**
-     * Keywords: override -> OTTO -> Yoast focus keyword.
+     * The shared precedence chain for a post field, as an ordered key list.
      *
-     * OTTO persists its keyword to both `_metasync_focus_keyword` and
-     * `_metasync_otto_keywords`, so the first is not strictly an override — but
-     * it is the one a user edit lands in, so it is read first either way.
+     * Resolution order among the stored MetaSync/OTTO tiers is
+     * Metasync_Seo_Precedence's to give, not this file's to restate: the global
+     * seo_priority setting and the per-post "Disable OTTO" toggle both reorder
+     * or trim the chain there, and a headless frontend must see the same tier
+     * order the rendered page resolves. Order only: value-level placeholder
+     * collapsing stays with the rendered emitters. The VALUES still come from
+     * the meta array this surface already read, keeping the one-pass contract
+     * and the read seams the tests subclass.
      *
-     * @param array $meta Raw post meta.
+     * @param string  $field A Metasync_Seo_Precedence::FIELD_* constant.
+     * @param WP_Post $post
+     * @return string[]
+     */
+    private static function precedence_keys($field, $post)
+    {
+        # The shared class is loaded by the plugin bootstrap, but this surface
+        # is composer-autoloaded on its own in the unit-test harness, where the
+        # bootstrap has not run. The require is a no-op everywhere else.
+        if (!class_exists('Metasync_Seo_Precedence')) {
+            require_once __DIR__ . '/class-metasync-seo-precedence.php';
+        }
+
+        return Metasync_Seo_Precedence::keys_for(
+            (int) $post->ID,
+            $field,
+            Metasync_Seo_Precedence::TYPE_POST
+        );
+    }
+
+    /**
+     * Keywords: the stored MetaSync/OTTO tiers in precedence order.
+     *
+     * The customer tier leads by default because it is the key a user edit lands
+     * in. The order and membership come from Metasync_Seo_Precedence, so the global
+     * "SEO Meta Priority" setting and the per-post "Disable OTTO" toggle order
+     * these tiers the same way they order them for the keywords tag the rendered
+     * page carries (seo-output resolves this same field through the shared
+     * class). That includes the persisted `_metasync_metakeywords` tier, which
+     * the toggle drops together with the staging tier. The shared class governs
+     * tier order only; value-level collapsing (placeholder snapshots) stays a
+     * rendered-page concern the raw one-pass meta read does not repeat.
+     *
+     * @param array   $meta Raw post meta.
+     * @param WP_Post $post
      * @return string
      */
-    private static function resolve_keywords($meta)
+    private static function resolve_keywords($meta, $post)
     {
         # Deliberately no Yoast rung. `_yoast_wpseo_focuskw` is an editor's
         # internal target keyword and is rendered nowhere on the public page, so
@@ -1839,6 +1880,22 @@ class Metasync_Headless_Seo_Surface
         # The importer copies keywords an operator has actually accepted into
         # `_metasync_focus_keyword`, which is the explicit act that should make
         # them public.
+        return self::first($meta, self::precedence_keys(Metasync_Seo_Precedence::FIELD_FOCUS_KEYWORD, $post));
+    }
+
+    /**
+     * Term keywords: the customer tier, then OTTO's staging key.
+     *
+     * The shared precedence class has no term keyword chain (no caller asks it
+     * for one), and both the priority demotion and the OTTO stand-down are
+     * post-only by design — so the term payload keeps this fixed order, exactly
+     * as it did before posts gained precedence-aware keywords.
+     *
+     * @param array $meta Raw term meta.
+     * @return string
+     */
+    private static function resolve_term_keywords($meta)
+    {
         return self::first($meta, array(
             '_metasync_focus_keyword',
             '_metasync_otto_keywords',
@@ -1964,6 +2021,10 @@ class Metasync_Headless_Seo_Surface
     /**
      * og:title: a customised OG title -> OTTO -> imported -> Yoast -> the SEO title.
      *
+     * The tier order and membership come from the shared precedence chain, so
+     * the per-post OTTO stand-down applies; the order otherwise never moves
+     * (social fields are not governed by the priority setting).
+     *
      * The OG meta box pre-fills its title from the post title and persists that
      * default on save, so a non-empty `_metasync_og_title` is not on its own
      * evidence of intent. Treating it as one would let an auto-filled post title
@@ -1978,15 +2039,20 @@ class Metasync_Headless_Seo_Surface
      */
     private static function resolve_og_title($meta, $post, $title)
     {
-        $og_title = self::first($meta, array('_metasync_og_title'));
-        if ($og_title !== '' && $og_title !== (string) $post->post_title) {
-            return $og_title;
+        $keys = self::precedence_keys(Metasync_Seo_Precedence::FIELD_OG_TITLE, $post);
+
+        # The customer tier leads (OG chains never demote) and only counts when
+        # it differs from the post title: the meta box pre-fills its fields from
+        # the post and persists those defaults on save.
+        if (isset($keys[0]) && $keys[0] === '_metasync_og_title') {
+            $customer = self::first($meta, array($keys[0]));
+            if ($customer !== '' && $customer !== (string) $post->post_title) {
+                return $customer;
+            }
+            array_shift($keys);
         }
 
-        $resolved = self::first($meta, array(
-            '_metasync_otto_og_title',
-            '_metasync_imported_og_title',
-        ));
+        $resolved = self::first($meta, $keys);
 
         if ($resolved === '') {
             $resolved = self::yoast_value($meta, '_yoast_wpseo_opengraph-title', $post);
@@ -1996,19 +2062,24 @@ class Metasync_Headless_Seo_Surface
     }
 
     /**
-     * og:description: override -> OTTO -> imported -> Yoast -> the meta description.
+     * og:description: the stored MetaSync/OTTO tiers in precedence order, then
+     * Yoast, then the meta description.
      *
-     * @param array  $meta        Raw post meta.
-     * @param string $description Already-resolved meta description.
+     * OG chains never demote (the global priority setting governs title,
+     * description and keywords only), so the order here is the historical one;
+     * what the shared chain adds is the per-post OTTO stand-down, which drops
+     * OTTO's staging tier from the tier order the same way the rendered page's
+     * emitter drops it. (The emitter additionally collapses stored snapshot
+     * values the raw one-pass read here does not — a rendered-page concern.)
+     *
+     * @param array   $meta        Raw post meta.
+     * @param string  $description Already-resolved meta description.
+     * @param WP_Post $post
      * @return string
      */
-    private static function resolve_og_description($meta, $description, $post = null)
+    private static function resolve_og_description($meta, $description, $post)
     {
-        $resolved = self::first($meta, array(
-            '_metasync_og_description',
-            '_metasync_otto_og_description',
-            '_metasync_imported_og_desc',
-        ));
+        $resolved = self::first($meta, self::precedence_keys(Metasync_Seo_Precedence::FIELD_OG_DESCRIPTION, $post));
 
         if ($resolved === '') {
             $resolved = self::yoast_value($meta, '_yoast_wpseo_opengraph-description', $post);
@@ -2076,19 +2147,21 @@ class Metasync_Headless_Seo_Surface
     }
 
     /**
-     * twitter:title: override -> OTTO -> imported -> Yoast -> the OG title.
+     * twitter:title: the stored MetaSync/OTTO tiers in precedence order, then
+     * Yoast, then the OG title.
      *
-     * @param array  $meta     Raw post meta.
-     * @param string $og_title Already-resolved OG title.
+     * Same shared chain as the OG fields: no demotion (social fields are not
+     * governed by the priority setting), but the per-post OTTO stand-down drops
+     * OTTO's staging tier.
+     *
+     * @param array   $meta     Raw post meta.
+     * @param string  $og_title Already-resolved OG title.
+     * @param WP_Post $post
      * @return string
      */
-    private static function resolve_twitter_title($meta, $og_title, $post = null)
+    private static function resolve_twitter_title($meta, $og_title, $post)
     {
-        $resolved = self::first($meta, array(
-            '_metasync_twitter_title',
-            '_metasync_otto_twitter_title',
-            '_metasync_imported_twitter_title',
-        ));
+        $resolved = self::first($meta, self::precedence_keys(Metasync_Seo_Precedence::FIELD_TWITTER_TITLE, $post));
 
         if ($resolved === '') {
             $resolved = self::yoast_value($meta, '_yoast_wpseo_twitter-title', $post);
@@ -2098,19 +2171,17 @@ class Metasync_Headless_Seo_Surface
     }
 
     /**
-     * twitter:description: override -> OTTO -> imported -> Yoast -> the OG description.
+     * twitter:description: the stored MetaSync/OTTO tiers in precedence order,
+     * then Yoast, then the OG description.
      *
-     * @param array  $meta           Raw post meta.
-     * @param string $og_description Already-resolved OG description.
+     * @param array   $meta           Raw post meta.
+     * @param string  $og_description Already-resolved OG description.
+     * @param WP_Post $post
      * @return string
      */
-    private static function resolve_twitter_description($meta, $og_description, $post = null)
+    private static function resolve_twitter_description($meta, $og_description, $post)
     {
-        $resolved = self::first($meta, array(
-            '_metasync_twitter_description',
-            '_metasync_otto_twitter_description',
-            '_metasync_imported_twitter_desc',
-        ));
+        $resolved = self::first($meta, self::precedence_keys(Metasync_Seo_Precedence::FIELD_TWITTER_DESCRIPTION, $post));
 
         if ($resolved === '') {
             $resolved = self::yoast_value($meta, '_yoast_wpseo_twitter-description', $post);

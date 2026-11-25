@@ -67,6 +67,42 @@ class Metasync_Redirection_Validator
     }
 
     /**
+     * Whether a redirect destination stays on this site, placeholder-aware.
+     *
+     * wp_validate_redirect() sanitizes the location through
+     * wp_sanitize_redirect(), which strips '$'. A naive
+     * `wp_validate_redirect($url, '') === $url` comparison therefore treats a
+     * same-site regex destination like '/new/$1' as off-site ('/new/1' comes
+     * back) and blocks the save. Substituting a plain sentinel segment for
+     * the placeholder on both sides of the comparison lets the host check
+     * see the destination's real shape:
+     *
+     * - an on-site path carrying the placeholder validates as itself and
+     *   passes;
+     * - an off-site URL carrying the placeholder still fails the host check;
+     * - a placeholder glued into the host ('http://$1.example.com/') becomes
+     *   a foreign host and stays blocked.
+     *
+     * Only '$1' is substituted, exactly matching the engine's runtime
+     * substitution (process_destination_url() str_replaces the literal '$1').
+     * '$10' therefore reads as '$1' followed by a literal '0', the same way
+     * the engine reads it. Other '$n' forms stay rejected: the engine never
+     * substitutes them, so a stored '$2' destination would silently redirect
+     * to the sanitized '/2' at runtime.
+     *
+     * @param string $url Destination as stored/entered.
+     * @return bool True when the destination is on this site.
+     */
+    public static function is_internal_destination($url)
+    {
+        $comparable = preg_replace('/\$1/', 'metasync-placeholder', (string) $url);
+        if ($comparable === null) {
+            $comparable = (string) $url;
+        }
+        return wp_validate_redirect($comparable, '') === $comparable;
+    }
+
+    /**
      * Screen a regex pattern for catastrophic backtracking before it is stored.
      *
      * Applies a hard length cap and rejects nested quantification — a

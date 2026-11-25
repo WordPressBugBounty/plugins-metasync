@@ -335,7 +335,7 @@ class MCP_Tool_Create_Redirect_From_404 extends MCP_Tool_Base {
                 'message' => 'Destination URL contains invalid characters (backslashes or protocol-relative hosts are not accepted).',
             ];
         }
-        if (!get_option('metasync_allow_external_redirects', 0) && !empty($destination) && wp_validate_redirect($destination, '') !== $destination) {
+        if (!get_option('metasync_allow_external_redirects', 0) && !empty($destination) && !Metasync_Redirection_Validator::is_internal_destination($destination)) {
             return [
                 'error' => 'external_destination',
                 'message' => 'Destination URL must be on this site. Enable "Allow External Redirects" in plugin settings to permit off-site redirects.',

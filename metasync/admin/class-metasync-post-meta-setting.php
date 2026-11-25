@@ -472,7 +472,7 @@ class Metasync_Post_Meta_Settings
 				require_once dirname(__FILE__, 2) . '/redirections/class-metasync-redirection-validator.php';
 			}
 			if (!Metasync_Redirection_Validator::is_safe_destination_syntax($dest)
-				|| (!get_option('metasync_allow_external_redirects', 0) && wp_validate_redirect($dest, '') !== $dest)) {
+				|| (!get_option('metasync_allow_external_redirects', 0) && !Metasync_Redirection_Validator::is_internal_destination($dest))) {
 				return;
 			}
 

@@ -1002,6 +1002,18 @@ class Metasync_Otto_Render_Strategy {
             $context['render_method'] = self::$current_method ?? 'buffer';
             metasync_otto_report_render_failure($reason, $message, $context, $level);
         }
+
+        # Analytics: at most one event per reason per day, fixed reason list only
+        # (never the message or context). Failures only, so healthy renders pay
+        # nothing. Must never affect the response being rendered.
+        if (in_array($reason, ['RENDER_DISCARDED', 'RENDER_NO_OUTPUT', 'RENDER_EXCEPTION'], true)
+            && class_exists('Metasync_PostHog')) {
+            try {
+                Metasync_PostHog::feature_once('otto_render_failure', ['reason' => strtolower($reason)], $reason, DAY_IN_SECONDS);
+            } catch (\Throwable $ignored) {
+                # Tracking is best-effort.
+            }
+        }
     }
 
     /**

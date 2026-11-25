@@ -342,8 +342,10 @@ class Metasync_Redirection_Database
 		}
 
 		if (!empty($filters['pattern_type'])) {
-			$where_conditions[] = "pattern_type = %s";
+			$where_conditions[] = "(pattern_type = %s OR sources_from LIKE %s)";
 			$where_values[] = $filters['pattern_type'];
+			$pattern_type = (string) $filters['pattern_type'];
+			$where_values[] = '%s:' . strlen($pattern_type) . ':"' . $wpdb->esc_like($pattern_type) . '"%';
 		}
 
 		if (!empty($filters['http_code'])) {
@@ -397,8 +399,10 @@ class Metasync_Redirection_Database
 		}
 
 		if (!empty($filters['pattern_type'])) {
-			$where_conditions[] = "pattern_type = %s";
+			$where_conditions[] = "(pattern_type = %s OR sources_from LIKE %s)";
 			$where_values[] = $filters['pattern_type'];
+			$pattern_type = (string) $filters['pattern_type'];
+			$where_values[] = '%s:' . strlen($pattern_type) . ':"' . $wpdb->esc_like($pattern_type) . '"%';
 		}
 
 		if (!empty($filters['http_code'])) {

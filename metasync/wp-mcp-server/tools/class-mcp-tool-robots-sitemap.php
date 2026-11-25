@@ -13,6 +13,56 @@ if (!defined('ABSPATH')) {
 }
 
 /**
+ * Helper: describe headless mode alongside a sitemap URL.
+ *
+ * The sitemap XML lives on this WordPress install and nowhere else — a headless
+ * frontend does not proxy /sitemap_index.xml, so rewriting the URL to the public
+ * domain would hand an agent a 404. The URL is therefore reported unchanged and
+ * annotated instead:
+ *
+ *   - `headless_mode` is always present, so an agent can tell "not headless"
+ *     apart from "an older build that never reported this".
+ *   - `headless_notice` appears only when headless is active, and says plainly
+ *     that the URL addresses the backend and must not be advertised to search
+ *     engines. The public robots.txt and sitemap belong to the frontend.
+ *
+ * Suppressing the URL was the alternative. It was rejected because the value is
+ * factually correct — it is where the XML is fetched from, which is exactly what
+ * an agent verifying a regeneration needs — and a missing key communicates
+ * nothing about why it is missing.
+ *
+ * Nothing changes for a non-headless site beyond the added `headless_mode`
+ * false: no existing key changes meaning or value.
+ *
+ * @param array $info Tool payload, annotated in place.
+ * @return void
+ */
+if (!function_exists('metasync_mcp_annotate_headless_sitemap')) {
+    function metasync_mcp_annotate_headless_sitemap(array &$info) {
+        $active = class_exists('Metasync_Headless_Config') && Metasync_Headless_Config::is_active();
+
+        $info['headless_mode'] = $active;
+
+        if ($active) {
+            // Under headless the runtime filter turns core sitemaps off on the
+            // backend regardless of what the stored option says, because the
+            // public frontend serves its own sitemap from the GraphQL data.
+            // The report must match the runtime, or an agent reading
+            // "enabled: true" would fetch /wp-sitemap.xml and get nothing.
+            if (isset($info['wordpress_core_sitemap_enabled'])) {
+                $info['wordpress_core_sitemap_enabled'] = false;
+            }
+
+            $info['headless_notice'] = 'Headless mode is active. This sitemap URL is served by the WordPress backend only; '
+                . 'the public site is a separate frontend that publishes its own sitemap and robots.txt. '
+                . 'Use this URL to fetch or verify the generated XML, but do not advertise it to search engines '
+                . 'or add it to robots.txt. The WordPress core sitemap (/wp-sitemap.xml) is disabled on this backend '
+                . 'while headless mode is active.';
+        }
+    }
+}
+
+/**
  * Get Robots.txt Tool
  */
 class MCP_Tool_Get_Robots_Txt extends MCP_Tool_Base {
@@ -202,6 +252,8 @@ class MCP_Tool_Get_Sitemap_Status extends MCP_Tool_Base {
         $sitemap_info['plugins'] = $sitemap_plugins;
         $sitemap_info['has_sitemap_plugin'] = in_array(true, $sitemap_plugins, true);
 
+        metasync_mcp_annotate_headless_sitemap($sitemap_info);
+
         return $this->success($sitemap_info);
     }
 }
@@ -255,13 +307,17 @@ class MCP_Tool_Regenerate_Sitemap extends MCP_Tool_Base {
         $sitemap_url = home_url('/sitemap_index.xml');
         $last_generated = $sitemap_generator->get_last_generated_time();
 
-        return $this->success([
+        $payload = [
             'regenerated' => true,
             'sitemap_url' => $sitemap_url,
             'sitemap_index' => $sitemap_url,
             'last_generated' => $last_generated,
             'message' => 'MetaSync sitemap generated successfully'
-        ], 'Sitemap regenerated successfully');
+        ];
+
+        metasync_mcp_annotate_headless_sitemap($payload);
+
+        return $this->success($payload, 'Sitemap regenerated successfully');
     }
 }
 

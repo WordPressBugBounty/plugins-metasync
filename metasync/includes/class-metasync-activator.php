@@ -95,6 +95,7 @@ class Metasync_Activator
 		'metasync_edge_cache_purge_drainer',
 		'metasync_host_blocking_check',
 		'metasync_host_blocking_weekly_check',
+		'metasync_sitemap_entries_rebuild',
 	];
 
 	/**
@@ -265,6 +266,11 @@ class Metasync_Activator
 		$json_file = self::get_whitelabel_settings_file();
 
 		if ($json_file === false) {
+			// No settings file: any recorded import failure referred to a
+			// file that no longer exists (removed by hand after a stuck
+			// deletion, or replaced by an update that ships none), so the
+			// failure record and its admin notice must not linger forever.
+			delete_option(self::IMPORT_FAILURE_OPTION);
 			return false;
 		}
 
@@ -305,6 +311,18 @@ class Metasync_Activator
 					$failure['invalid_fields'] = self::$last_import_invalid_fields;
 				}
 				update_option(self::IMPORT_FAILURE_OPTION, $failure);
+
+				// When only the deletion of the imported file failed, the
+				// settings themselves are imported and verified already.
+				// Record the fingerprint anyway so later requests retry the
+				// deletion through the already-imported path instead of
+				// re-importing: re-running the full import for an undeletable
+				// file would re-apply the package values on every backoff
+				// expiry and silently revert later authorized writes.
+				if (self::$last_import_error === 'settings_file_delete_failed') {
+					update_option('metasync_whitelabel_file_mtime', $file_mtime);
+					update_option('metasync_whitelabel_file_hash', $file_hash);
+				}
 				return false;
 			}
 			delete_option(self::IMPORT_FAILURE_OPTION);
@@ -312,9 +330,61 @@ class Metasync_Activator
 			// Record the file only after the complete import succeeds.
 			update_option('metasync_whitelabel_file_mtime', $file_mtime);
 			update_option('metasync_whitelabel_file_hash', $file_hash);
+		} elseif (self::remove_whitelabel_settings_file()) {
+			// The bundled file reappeared with content that was already
+			// imported (for example the package was re-copied over the plugin
+			// directory). The database already holds these settings, so the
+			// file is removed again without re-importing anything. A stale
+			// failure record from a previous deletion attempt must not keep
+			// the admin notice alive once the file is gone.
+			delete_option(self::IMPORT_FAILURE_OPTION);
+		} else {
+			update_option(self::IMPORT_FAILURE_OPTION, array(
+				'file_hash' => $file_hash,
+				'failed_at' => time(),
+				'error' => 'settings_file_delete_failed',
+			));
+			return false;
 		}
 
 		return true;
+	}
+
+	/**
+	 * Delete the bundled white-label settings file from the plugin directory.
+	 *
+	 * The JSON carries the plaintext settings password and the recovery email,
+	 * so once its contents have been imported it must not stay web-readable
+	 * under wp-content/plugins/. Both known locations are removed: the plugin
+	 * root and the nested extracted-zip path. Deletion is intentionally only
+	 * called after a successful import (or for content whose hash was already
+	 * recorded), so a failing import keeps the file for the retry logic.
+	 *
+	 * @return bool True when no settings file remains in the plugin directory.
+	 */
+	private static function remove_whitelabel_settings_file()
+	{
+		$plugin_dir = plugin_dir_path(dirname(__FILE__));
+		$candidates = array(
+			$plugin_dir . 'whitelabel-settings.json',
+			$plugin_dir . 'metasync/whitelabel-settings.json',
+		);
+
+		$removed_all = true;
+		foreach ($candidates as $candidate) {
+			if (!file_exists($candidate)) {
+				continue;
+			}
+			// file_exists() after the delete guards the race where another
+			// request removed the file first: a vanished file counts as
+			// removed, not failed. unlink() is intentional here — the
+			// boolean result is required and wp_delete_file() returns void.
+			if (!unlink($candidate) && file_exists($candidate)) { // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink
+				$removed_all = false;
+			}
+		}
+
+		return $removed_all;
 	}
 
 	/**
@@ -357,7 +427,9 @@ class Metasync_Activator
 			'branding_field_invalid' => 'the white-label branding values are not valid',
 			'plugin_header_write_failed' => 'the plugin file headers could not be updated (is metasync.php writable?)',
 			'recovery_lock_busy' => 'another password operation was in progress',
+			'recovery_api_unavailable' => 'the plugin files changed mid-update; the import will retry automatically',
 			'options_write_failed' => 'the settings could not be saved',
+			'settings_file_delete_failed' => 'the imported settings file could not be deleted from the plugin directory (are the plugin files writable?)',
 		);
 		$reason = isset($failure['error'], $reasons[$failure['error']]) ? $reasons[$failure['error']] : 'an unexpected error occurred';
 
@@ -437,10 +509,48 @@ class Metasync_Activator
 			// Merge imported settings with existing (imported settings take precedence)
 			$options['whitelabel'] = array_merge($options['whitelabel'], $whitelabel_settings);
 
-			// The settings password travels as plaintext in the export file so it
-			// can be imported on a site with different salts — encrypt it at rest.
-			if (!empty($options['whitelabel']['settings_password']) && is_string($options['whitelabel']['settings_password'])) {
-				$options['whitelabel']['settings_password'] = Metasync::encrypt_secret($options['whitelabel']['settings_password']);
+			// A mixed in-request file swap can leave an old Metasync class in
+			// memory next to this new activator; defer rather than fatal.
+			/** @phpstan-ignore-next-line function.alreadyNarrowedType -- stale-class guard */
+			if (!method_exists('Metasync', 'is_valid_whitelabel_password_representation')
+				/** @phpstan-ignore-next-line function.alreadyNarrowedType -- stale-class guard */
+				|| !method_exists('Metasync', 'normalize_whitelabel_password_for_storage')) {
+				self::$last_import_error = 'recovery_api_unavailable';
+				return false;
+			}
+
+			// The settings password travels as a one-way hash in modern export
+			// files; legacy files from before the change carry plaintext.
+			// Validate and normalize the PACKAGE value before the merge, so a
+			// stored at-rest password is never mistaken for imported data. A
+			// malformed or legacy-cipher lookalike must fail the import
+			// (keeping the file and the backoff) rather than install a lock
+			// nobody can ever open; packages never carry the reversible
+			// enc_v1 form — it was encrypted with the EXPORTING site's salts
+			// and could never be verified on this site.
+			// A hand-edited package can carry a non-string password (JSON
+			// number, boolean, array). Storing it raw would leave the
+			// settings permanently locked behind a value no typed password
+			// can ever match and that the recovery flow treats as "no
+			// password configured" - so reject the package instead.
+			if (isset($whitelabel_settings['settings_password']) && !is_string($whitelabel_settings['settings_password'])) {
+				self::$last_import_error = 'json_structure_invalid';
+				return false;
+			}
+			$package_password = isset($whitelabel_settings['settings_password']) ? $whitelabel_settings['settings_password'] : null;
+			if (is_string($package_password) && $package_password !== '') {
+				if ((strpos($package_password, 'hash_v1:') === 0 || strpos($package_password, 'enc_v1:') === 0)
+					&& !Metasync::is_valid_whitelabel_password_representation($package_password)) {
+					self::$last_import_error = 'json_structure_invalid';
+					return false;
+				}
+				if (strpos($package_password, 'enc_v1:') === 0) {
+					self::$last_import_error = 'json_structure_invalid';
+					return false;
+				}
+				// Write the normalized value into the merged options (the
+				// merge above already copied the raw package value).
+				$options['whitelabel']['settings_password'] = Metasync::normalize_whitelabel_password_for_storage($package_password);
 			}
 
 			// Update timestamp
@@ -532,6 +642,27 @@ class Metasync_Activator
 				return false;
 			}
 		}
+
+		// This import writes a complete, self-consistent options array, not a
+		// form submission. When the sanitizer is already attached in this
+		// request (an update over an ACTIVE install: admin_init has completed
+		// before the upgrader hook runs), re-running it here would rebuild the
+		// whitelabel section from the STORED keys and silently drop every
+		// branding key the package introduces, so the post-write verification
+		// below would always report options_write_failed. Detach the form
+		// sanitizer for this single programmatic write and restore it right
+		// after; the recovery protection filter stays active and the recovery
+		// lock/authorize still guard the password itself.
+		$sanitize_filter_tag = 'sanitize_option_' . Metasync::option_name;
+		$sanitize_was_attached = false;
+		if (class_exists('Metasync_Settings_Registration') && function_exists('remove_filter')) {
+			$sanitize_was_attached = (bool) remove_filter(
+				$sanitize_filter_tag,
+				array(Metasync_Settings_Registration::instance(), 'sanitize'),
+				10
+			);
+		}
+
 		try {
 			if ($carries_password) {
 				Metasync_Settings_Registration::authorize_recovery_password_write(true);
@@ -542,6 +673,15 @@ class Metasync_Activator
 				Metasync_Settings_Registration::authorize_recovery_password_write(false);
 				Metasync_Admin_Ajax::instance()->release_recovery_lock($import_lock_owner);
 			}
+			// Restore the form sanitizer exactly as WordPress had registered it
+			// (register_setting attaches it with default priority and arity).
+			if ($sanitize_was_attached) {
+				add_filter(
+					$sanitize_filter_tag,
+					array(Metasync_Settings_Registration::instance(), 'sanitize'),
+					10
+				);
+			}
 		}
 		if (get_option('metasync_options', null) !== $options) {
 			if (self::atomically_replace_plugin_file($plugin_file, $original_plugin_content)) {
@@ -551,8 +691,14 @@ class Metasync_Activator
 			return false;
 		}
 
-		// Optionally delete the JSON file after successful import (uncomment if desired)
-		// unlink($json_file);
+		// The import fully succeeded, so the bundled file must not remain
+		// web-readable: it carries the plaintext settings password and the
+		// recovery email. A failed deletion is treated as a failed import so
+		// the existing backoff and failure notice retry it automatically.
+		if (!self::remove_whitelabel_settings_file()) {
+			self::$last_import_error = 'settings_file_delete_failed';
+			return false;
+		}
 
 		return true;
 	}
@@ -582,14 +728,17 @@ class Metasync_Activator
 	 *
 	 * @since 2.5.0
 	 */
-	public static function sync_plugin_file_headers()
+	public static function sync_plugin_file_headers($trusted_update_context = false)
 	{
-		if (!current_user_can('manage_options')) {
+		if (!$trusted_update_context && !current_user_can('manage_options')) {
 			return false;
 		}
 
 		$options = get_option('metasync_options', array());
-		$general = $options['general'] ?? array();
+		$options = is_array($options) ? $options : array();
+		$general = isset($options['general']) && is_array($options['general'])
+			? $options['general']
+			: array();
 
 		// Build the import_data format expected by update_plugin_file_headers
 		$import_data = array(

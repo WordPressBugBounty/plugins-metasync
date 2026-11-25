@@ -103,6 +103,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 '<input type="text" class="regular-text" name="source_url[]" value="">' +
                 '<select name="search_type[]">' +
                     '<option value="exact">Exact Match</option>' +
+                    '<option value="contain">Contains</option>' +
                     '<option value="start">Starts With</option>' +
                     '<option value="end">Ends With</option>' +
                     '<option value="wildcard">Wildcard (*)</option>' +

@@ -2003,7 +2003,9 @@ class Metasync_Seo_Output
 			return false;
 		}
 
-		return $entry;
+		// The loc core built is get_author_posts_url() — a public archive URL on
+		// the WordPress host, so it needs the same rehosting as a post or term.
+		return $this->rehost_sitemap_entry($entry);
 	}
 
 	/**
@@ -2077,6 +2079,90 @@ class Metasync_Seo_Output
 				return false; // Exclude from sitemap index
 			}
 		}
+
+		return $sitemap_entry;
+	}
+
+	/**
+	 * Rehost the permalink in a WordPress core post sitemap entry
+	 *
+	 * WordPress core's posts provider fills `loc` with get_permalink(), which names
+	 * the WordPress host. On a headless site that host is the backend nobody should
+	 * reach, so the URL search engines are handed has to name the frontend instead.
+	 *
+	 * @since 1.0.0
+	 * @param array $sitemap_entry Sitemap entry for the post
+	 * @param WP_Post $post Post object
+	 * @param string $post_type Name of the post type
+	 * @return array|false Modified sitemap entry or false to exclude
+	 */
+	public function filter_sitemap_posts_entry($sitemap_entry, $post, $post_type) {
+		return $this->rehost_sitemap_entry($sitemap_entry, $post_type);
+	}
+
+	/**
+	 * Rehost the term link in a WordPress core taxonomy sitemap entry
+	 *
+	 * Core's taxonomies provider fills `loc` with get_term_link(). A term archive
+	 * belongs to no single post type, so no per-post-type path prefix applies.
+	 *
+	 * @since 1.0.0
+	 * @param array $sitemap_entry Sitemap entry for the term
+	 * @param int $term_id Term ID
+	 * @param string $taxonomy Taxonomy name
+	 * @param WP_Term $term Term object
+	 * @return array|false Modified sitemap entry or false to exclude
+	 */
+	public function filter_sitemap_taxonomies_entry($sitemap_entry, $term_id, $taxonomy, $term) {
+		return $this->rehost_sitemap_entry($sitemap_entry);
+	}
+
+	/**
+	 * Move a core sitemap entry's `loc` onto the public frontend domain
+	 *
+	 * Shared by the post, term and author entry filters, which differ only in
+	 * whether a post type is available to resolve a path prefix from.
+	 *
+	 * Only reached when WordPress core owns the sitemap: MetaSync's own sitemap
+	 * feature forces wp_sitemaps_enabled to false while it is on, and under
+	 * ACTIVE headless the generator suppresses core sitemaps entirely
+	 * (core_sitemaps_off_under_headless), so core's providers — and therefore
+	 * these filters — never run in either configuration.
+	 *
+	 * Headless off, or on without a frontend domain stored, hands the entry back
+	 * exactly as core built it. Only an active headless install is rewritten, and
+	 * then a URL the builder refuses to translate drops the whole entry rather than
+	 * publishing an empty `loc` or leaking the backend host.
+	 *
+	 * @since 1.0.0
+	 * @param mixed $sitemap_entry Sitemap entry as core built it. Typed loosely
+	 *                             because any filter earlier in the chain may
+	 *                             have replaced it — with false to exclude the
+	 *                             entry, or with something else entirely — so
+	 *                             the guards below cover a real boundary.
+	 * @param string $post_type Post type for an optional frontend path prefix
+	 * @return array|false Modified sitemap entry or false to exclude
+	 */
+	private function rehost_sitemap_entry($sitemap_entry, $post_type = '') {
+		// Same-statement guard: this file can render before the headless
+		// boot classes are loadable (upgrade window), and an absent class
+		// must mean "not headless", not a fatal.
+		if (!class_exists('Metasync_Headless_Config') || !Metasync_Headless_Config::is_active()) {
+			return $sitemap_entry;
+		}
+
+		// Another filter may already have replaced the entry with false, or dropped
+		// the key. Neither carries a URL, so there is nothing here to rehost.
+		if (!is_array($sitemap_entry) || !isset($sitemap_entry['loc']) || !is_string($sitemap_entry['loc'])) {
+			return $sitemap_entry;
+		}
+
+		$public_url = Metasync_Headless_Url_Builder::from_wp_url($sitemap_entry['loc'], $post_type);
+		if ($public_url === '') {
+			return false;
+		}
+
+		$sitemap_entry['loc'] = $public_url;
 
 		return $sitemap_entry;
 	}

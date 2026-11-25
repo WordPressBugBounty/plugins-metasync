@@ -1525,7 +1525,15 @@ class Metasync_Settings_Fields {
         }
         
         printf('</div>');
-        
+
+        // Connecting creates an account-level key, so the platform only lets
+        // account owners and admins do it. The plugin cannot see the user's
+        // platform role, so this is shown to everyone next to the button.
+        printf(
+            '<p class="metasync-sa-connect-note">Only %s account owners or admins can connect this site.</p>',
+            esc_html(Metasync::get_effective_plugin_name())
+        );
+
         printf('<div style="margin-top: 15px;">');
         printf('<details style="margin-top: 10px;">');
         printf('<summary style="cursor: pointer; color: #666; font-size: 13px;">Authentication Tips</summary>');

@@ -307,6 +307,7 @@ class Metasync_MCP_Server {
             );
 
             if (is_wp_error($rate_result)) {
+                $this->track_outcome('throttled');
                 $error_data  = $rate_result->get_error_data();
                 $retry_after = isset($error_data['retry_after']) ? (int) $error_data['retry_after'] : $window;
 
@@ -412,6 +413,16 @@ class Metasync_MCP_Server {
         // Check authentication
         $auth_result = $this->authenticate_request($request);
         if (is_wp_error($auth_result)) {
+            // Hour-gated by fixed WP_Error code. Never per-event:
+            // anyone can generate unbounded failures. No source or IP is sent.
+            if (class_exists('Metasync_PostHog')) {
+                $failure_code = $auth_result->get_error_code();
+                $known_codes = ['authentication_failed', 'mcp_key_invalid', 'mcp_key_revoked', 'mcp_key_expired', 'mcp_key_owner_invalid', 'mcp_key_access_denied', 'token_revoked', 'invalid_api_key', 'missing_api_key', 'insufficient_permissions', 'bridge_authentication_failed'];
+                // At most one event per code per hour: failures are attacker-controlled input.
+                Metasync_PostHog::feature_once('mcp_auth_failed', array(
+                    'error_code' => in_array($failure_code, $known_codes, true) ? $failure_code : 'other',
+                ), in_array($failure_code, $known_codes, true) ? $failure_code : 'other', HOUR_IN_SECONDS);
+            }
             // A revoked or expired credential is not a guess. These error
             // codes are only returned after the presented credential matched
             // a real one (a valid JWT signature over the current secret, or
@@ -624,6 +635,7 @@ class Metasync_MCP_Server {
         }
 
         if ($row->status === 'revoked') {
+            $this->track_mcp_key_event('mcp_key_revoked_used', $row, ['reason' => 'revoked']);
             return new WP_Error(
                 'mcp_key_revoked',
                 'This MCP key has been revoked.',
@@ -632,6 +644,11 @@ class Metasync_MCP_Server {
         }
 
         if (Metasync_MCP_Keys::is_expired_row($row)) {
+            $expired_at = strtotime($row->expires_at . ' UTC');
+            $this->track_mcp_key_event('mcp_key_expired_used', $row, [
+                'reason' => 'expired',
+                'days_since_expiry' => $expired_at ? max(0, (int) floor((time() - $expired_at) / DAY_IN_SECONDS)) : 0,
+            ]);
             return new WP_Error(
                 'mcp_key_expired',
                 'This MCP key has expired.',
@@ -670,9 +687,39 @@ class Metasync_MCP_Server {
             'access'   => ($row->access_level === Metasync_MCP_Keys::ACCESS_FULL) ? Metasync_MCP_Keys::ACCESS_FULL : Metasync_MCP_Keys::ACCESS_READ,
         ];
 
+        // Activation signal: the first successful authentication of a key.
+        // mark_used() stamps last_used_at, so this can only fire once per key.
+        if (empty($row->last_used_at) || $row->last_used_at === '0000-00-00 00:00:00') {
+            $created_ts = isset($row->created_at) ? strtotime($row->created_at . ' UTC') : false;
+            $this->track_mcp_key_event('mcp_key_first_used', $row, [
+                'hours_since_created' => $created_ts ? max(0, (int) floor((time() - $created_ts) / HOUR_IN_SECONDS)) : 0,
+            ]);
+        }
+
         Metasync_MCP_Keys::mark_used($row);
 
         return true;
+    }
+
+    /**
+     * Fire a key lifecycle analytics event. Only enum-like fields leave the
+     * site: never the key name, hash, last four characters or row ID. The
+     * transient dedupe is keyed on the row ID but that ID is not sent.
+     *
+     * @param string $event Event name.
+     * @param object $row   Key row.
+     * @param array  $extra Additional safe properties.
+     * @return void
+     */
+    private function track_mcp_key_event($event, $row, array $extra = []) {
+        if (!class_exists('Metasync_PostHog')) {
+            return;
+        }
+        $props = array_merge(
+            ['access_level' => (isset($row->access_level) && $row->access_level === Metasync_MCP_Keys::ACCESS_FULL) ? 'full' : 'read'],
+            $extra
+        );
+        Metasync_PostHog::feature_once($event, $props, 'key:' . (int) $row->id, $event === 'mcp_key_first_used' ? 365 * DAY_IN_SECONDS : DAY_IN_SECONDS);
     }
 
     /**
@@ -723,6 +770,21 @@ class Metasync_MCP_Server {
     }
 
     /**
+     * Analytics only: counts a throttled/denied/failed call in the daily MCP
+     * summary. Consent-gated inside, and never allowed to alter the response.
+     */
+    private function track_outcome($kind) {
+        if (!class_exists('Metasync_PostHog')) {
+            return;
+        }
+        try {
+            Metasync_PostHog::mcp_outcome($kind);
+        } catch (\Throwable $ignored) {
+            // Best-effort.
+        }
+    }
+
+    /**
      * Handle tools/call method
      *
      * @param array $params Request parameters
@@ -745,6 +807,7 @@ class Metasync_MCP_Server {
         if (is_array($this->authenticated_identity) && $this->authenticated_identity['type'] === 'mcp_key') {
             $denial = Metasync_MCP_Tool_Access::tool_denied_reason($tool_name, $this->authenticated_identity);
             if (is_wp_error($denial)) {
+                $this->track_outcome('denied');
                 throw new Exception($denial->get_error_message()); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- JSON-RPC error payload, JSON-encoded on output, never rendered as HTML
             }
         }
@@ -764,6 +827,7 @@ class Metasync_MCP_Server {
         } catch (InvalidArgumentException $e) {
             throw $e;
         } catch (Exception $e) {
+            $this->track_outcome('failed');
             throw new Exception('Tool execution failed: ' . $e->getMessage()); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- JSON-RPC error payload, JSON-encoded on output, never rendered as HTML; escaping here would corrupt message bytes
         }
     }

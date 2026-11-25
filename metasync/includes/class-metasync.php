@@ -454,6 +454,18 @@ class Metasync
 		// on — so with the mode off nothing about this request changes.
 		Metasync_Headless_Graphql::init();
 
+		// Deferred rebuild of the headless sitemap entry list: the GraphQL data
+		// surface schedules this single event on a cache miss so the
+		// whole-catalog crawl runs in cron, never inside a page query. The
+		// callable is a plain string class name — the composer classmap loads
+		// the generator when the event fires, not on every request. The
+		// handler itself re-checks the feature, delete-marker and cache state,
+		// so with headless off or the sitemap deleted it is a no-op.
+		add_action(
+			'metasync_sitemap_entries_rebuild',
+			array('Metasync_Sitemap_Generator', 'rebuild_sitemap_entries')
+		);
+
 		// Headless stale-while-revalidate OTTO refresh: background safety net for
 		// missed/delayed OTTO deployment webhooks. Every branch is gated on
 		// Metasync_Headless_Config::is_active(), so with headless mode off this
@@ -507,6 +519,18 @@ class Metasync
 		$this->loader->add_filter('wp_sitemaps_users_entry', $seo_output, 'filter_sitemap_users', 10, 2);
 		$this->loader->add_filter('wp_sitemaps_add_provider', $seo_output, 'filter_sitemap_providers', 10, 2);
 		$this->loader->add_filter('wp_sitemaps_index_entry', $seo_output, 'filter_sitemap_index_entries', 10, 4);
+
+		// Headless mode: rehost the post and term permalinks WordPress core puts in
+		// its own sitemap. These two filters only ever fire when CORE owns the
+		// sitemap — MetaSync's sitemap feature forces wp_sitemaps_enabled to false
+		// while it is on, and under ACTIVE headless the generator additionally
+		// suppresses core sitemaps outright via core_sitemaps_off_under_headless()
+		// (core cannot exclude an entry, so a refused URL must never reach its
+		// URL list). Both configurations keep core's providers from running; on a
+		// non-headless site with the feature off the callbacks hand back the
+		// entry untouched.
+		$this->loader->add_filter('wp_sitemaps_posts_entry', $seo_output, 'filter_sitemap_posts_entry', 10, 3);
+		$this->loader->add_filter('wp_sitemaps_taxonomies_entry', $seo_output, 'filter_sitemap_taxonomies_entry', 10, 4);
 
 		// AMP cleanup functionality - remove metasync_optimized attribute from head on AMP pages
 		$this->loader->add_action('template_redirect', $seo_output, 'cleanup_amp_head_attribute', 1);
@@ -1468,47 +1492,340 @@ class Metasync
 	}
 
 	/**
-	 * Get the decrypted whitelabel settings password.
+	 * Storage prefix marking a value as a one-way password hash.
 	 *
-	 * Reads the stored (encrypted) value and returns the plaintext for
-	 * verification or authorized display. A legacy plaintext value found in
-	 * storage is migrated to the encrypted format in place (one-time migration
-	 * on read). Returns '' when no password is set or when an encrypted value
-	 * can no longer be decrypted (salts changed / corrupt) — in that case the
-	 * stored value still counts as "password set" for protection checks, but
-	 * the user password cannot authenticate until it is reset.
-	 *
-	 * @return string
+	 * The white-label settings password is stored, exported and distributed
+	 * ONLY in this representation: salted, slow and non-reversible, so a
+	 * distributed package or a database dump can verify an unlock attempt
+	 * but can never recover the password itself.
 	 */
-	public static function get_whitelabel_password()
-	{
-		$whitelabel = self::get_whitelabel_settings();
-		$stored = $whitelabel['settings_password'] ?? '';
+	private const WHITELABEL_HASH_PREFIX = 'hash_v1:';
 
-		if (!is_string($stored) || $stored === '') {
+	/**
+	 * Current PBKDF2-SHA256 iteration count for new white-label password
+	 * hashes (OWASP 2023 floor for PBKDF2-HMAC-SHA256). Stored hashes below
+	 * this floor are transparently rehashed after a successful verify.
+	 */
+	private const WHITELABEL_PW_ITERATIONS = 600000;
+
+	/**
+	 * Hard upper bound on the KDF cost accepted from any stored or imported
+	 * hash representation. A crafted package could otherwise pin a worker
+	 * for minutes per unlock attempt (CPU exhaustion / effective lockout).
+	 */
+	private const WHITELABEL_PW_MAX_ITERATIONS = 2000000;
+
+	/** Hard upper bound on the bcrypt cost accepted in hash_v1: payloads. */
+	private const WHITELABEL_PW_MAX_BCRYPT_COST = 15;
+
+	/**
+	 * Determine whether a stored value is a one-way white-label password hash.
+	 *
+	 * @param mixed $value
+	 * @return bool
+	 */
+	public static function is_whitelabel_password_hash($value)
+	{
+		return is_string($value) && strncmp($value, self::WHITELABEL_HASH_PREFIX, strlen(self::WHITELABEL_HASH_PREFIX)) === 0;
+	}
+
+	/**
+	 * Hash a white-label settings password into the distributable one-way
+	 * representation.
+	 *
+	 * Produces `hash_v1:pbkdf2-sha256$<iterations>$<b64salt>$<b64digest>` with a
+	 * fresh random 16-byte salt. PBKDF2-HMAC-SHA256 is used because it is PHP
+	 * core (hash_pbkdf2, no extension dependency on any host) and Python
+	 * stdlib (hashlib.pbkdf2_hmac, no pip dependency in the CI builder), so
+	 * the plugin and the package builder can produce identical formats.
+	 * An empty string hashes to '' (no password set).
+	 *
+	 * @param string   $plaintext  Password to hash.
+	 * @param int|null $iterations Iteration count; defaults to the current floor.
+	 * @return string Hash representation, or '' for an empty input.
+	 */
+	public static function hash_whitelabel_password($plaintext, $iterations = null)
+	{
+		$plaintext = (string) $plaintext;
+		if ($plaintext === '') {
 			return '';
 		}
 
-		// One-time migration: encrypt a legacy plaintext value in place.
-		// This is a whole-blob read-modify-write of metasync_options during a
-		// read request; a concurrent settings save could theoretically clobber
-		// it, but it fires at most once per legacy install so the window is
-		// accepted rather than adding a dedicated option.
-		if (!self::is_encrypted_secret($stored)) {
-			$encrypted = self::encrypt_secret($stored);
-			if (self::is_encrypted_secret($encrypted)) {
-				$options = self::get_option();
-				if (!is_array($options)) {
-					$options = [];
-				}
-				$options['whitelabel']['settings_password'] = $encrypted;
-				self::set_option($options);
-			}
-			return $stored;
+		$iterations = $iterations === null ? self::WHITELABEL_PW_ITERATIONS : max(1, (int) $iterations);
+		$salt = random_bytes(16);
+		$digest = hash_pbkdf2('sha256', $plaintext, $salt, $iterations, 32, true);
+
+		return self::WHITELABEL_HASH_PREFIX . 'pbkdf2-sha256$' . $iterations . '$' . base64_encode($salt) . '$' . base64_encode($digest);
+	}
+
+	/**
+	 * Verify a candidate password against a stored one-way hash representation.
+	 *
+	 * Pure verifier: it never reads or writes stored state, so the recovery
+	 * protection filter and the importer can reuse it safely. Accepts the
+	 * plugin's own pbkdf2-sha256 payloads and bcrypt-style password_hash()
+	 * payloads (so a future switch to password_hash() output still verifies).
+	 * KDF costs above the accepted caps are rejected outright so a crafted
+	 * stored value cannot pin a worker for minutes per attempt.
+	 *
+	 * @param string $attempt Candidate password.
+	 * @param string $hash    Full `hash_v1:...` representation.
+	 * @return bool
+	 */
+	public static function verify_whitelabel_password_hash($attempt, $hash)
+	{
+		$attempt = (string) $attempt;
+		if (!self::is_whitelabel_password_hash($hash) || $attempt === '') {
+			return false;
 		}
 
-		$plaintext = self::decrypt_secret($stored);
-		return $plaintext === false ? '' : $plaintext;
+		$payload = substr($hash, strlen(self::WHITELABEL_HASH_PREFIX));
+
+		// bcrypt-family payload ($2y$/$2a$/$2b$...) — PHP's password_verify
+		// is the canonical, timing-safe verifier for these.
+		if (preg_match('/^\$2[aby]\$(\d{2})\$[.\/A-Za-z0-9]{53}\z/', $payload, $cost_match) === 1) {
+			if ((int) $cost_match[1] > self::WHITELABEL_PW_MAX_BCRYPT_COST) {
+				return false;
+			}
+			return password_verify($attempt, $payload);
+		}
+
+		$parts = explode('$', $payload);
+		if (count($parts) !== 4 || $parts[0] !== 'pbkdf2-sha256') {
+			return false;
+		}
+		if (!ctype_digit($parts[1])) {
+			return false;
+		}
+		$iterations = (int) $parts[1];
+		if ($iterations < 1 || $iterations > self::WHITELABEL_PW_MAX_ITERATIONS) {
+			return false;
+		}
+		$salt = base64_decode($parts[2], true);
+		$expected = base64_decode($parts[3], true);
+		if ($salt === false || $expected === false || $salt === '' || strlen($expected) !== 32) {
+			return false;
+		}
+
+		$computed = hash_pbkdf2('sha256', $attempt, $salt, $iterations, 32, true);
+		return hash_equals($expected, $computed);
+	}
+
+	/**
+	 * Parse a stored pbkdf2 hash representation and return its iteration count.
+	 *
+	 * @param string $hash Full `hash_v1:...` representation.
+	 * @return int Positive iteration count, or 0 when unparsable / not pbkdf2.
+	 */
+	public static function whitelabel_password_hash_iterations($hash)
+	{
+		if (!self::is_whitelabel_password_hash($hash)) {
+			return 0;
+		}
+		$parts = explode('$', substr($hash, strlen(self::WHITELABEL_HASH_PREFIX)));
+		if (count($parts) !== 4 || $parts[0] !== 'pbkdf2-sha256' || !ctype_digit($parts[1])) {
+			return 0;
+		}
+		$iterations = (int) $parts[1];
+		if ($iterations < 1 || $iterations > self::WHITELABEL_PW_MAX_ITERATIONS) {
+			return 0;
+		}
+		return $iterations;
+	}
+
+	/**
+	 * Structural validation of a stored-format password representation.
+	 *
+	 * Distinguishes a genuine `hash_v1:` / `enc_v1:` stored value (produced by
+	 * the plugin itself and safe to pass through a save unchanged) from a user
+	 * who merely typed a password that starts with one of those prefixes: the
+	 * former parses, the latter does not and is treated as an ordinary
+	 * password (or rejected, depending on the caller).
+	 *
+	 * @param mixed $value
+	 * @return bool
+	 */
+	public static function is_valid_whitelabel_password_representation($value)
+	{
+		if (!is_string($value) || $value === '') {
+			return false;
+		}
+
+		if (self::is_whitelabel_password_hash($value)) {
+			$payload = substr($value, strlen(self::WHITELABEL_HASH_PREFIX));
+			if (preg_match('/^\$2[aby]\$(\d{2})\$[.\/A-Za-z0-9]{53}\z/', $payload, $cost_match) === 1) {
+				return (int) $cost_match[1] <= self::WHITELABEL_PW_MAX_BCRYPT_COST;
+			}
+			$parts = explode('$', $payload);
+			if (count($parts) !== 4 || $parts[0] !== 'pbkdf2-sha256'
+				|| !ctype_digit($parts[1]) || (int) $parts[1] < 1
+				|| (int) $parts[1] > self::WHITELABEL_PW_MAX_ITERATIONS) {
+				return false;
+			}
+			$salt = base64_decode($parts[2], true);
+			$digest = base64_decode($parts[3], true);
+			return $salt !== false && $digest !== false && $salt !== '' && strlen($digest) === 32;
+		}
+
+		if (self::is_encrypted_secret($value)) {
+			$raw = base64_decode(substr($value, strlen(self::SECRET_ENC_PREFIX)), true);
+			return $raw !== false && strlen($raw) >= 12 + 16 + 1;
+		}
+
+		return false;
+	}
+
+	/**
+	 * Store a one-way hash representation of the white-label password.
+	 *
+	 * Authorized read-modify-write of metasync_options: the recovery protection
+	 * filter swaps unauthorized settings_password writes back to the stored
+	 * value, so migrations and rehashes must pass through here. A write
+	 * failure is non-fatal (verification already succeeded).
+	 *
+	 * @param string $hash Full `hash_v1:...` representation.
+	 * @return bool True when the representation was persisted.
+	 */
+	private static function store_whitelabel_password_hash($hash)
+	{
+		if (!self::is_whitelabel_password_hash($hash)) {
+			return false;
+		}
+
+		if (!class_exists('Metasync_Settings_Registration')) {
+			require_once __DIR__ . '/class-metasync-settings-registration.php';
+		}
+
+		// The updater can replace plugin files mid-request; when the class
+		// that just loaded predates the authorization helper, skip the write
+		// instead of fataling. The next request migrates normally. PHPStan
+		// sees the method in the current source; the guard is for a stale
+		// in-memory class during an in-request file swap.
+		/** @phpstan-ignore-next-line function.alreadyNarrowedType */
+		if (!method_exists('Metasync_Settings_Registration', 'authorize_recovery_password_write')) {
+			return false;
+		}
+
+		$options = self::get_option();
+		if (!is_array($options)) {
+			$options = [];
+		}
+
+		$options['whitelabel']['settings_password'] = $hash;
+		Metasync_Settings_Registration::authorize_recovery_password_write(true);
+		try {
+			return (bool) self::set_option($options);
+		} finally {
+			Metasync_Settings_Registration::authorize_recovery_password_write(false);
+		}
+	}
+
+	/**
+	 * Verify a white-label settings unlock attempt against the stored value.
+	 *
+	 * This is the single verification gate. It NEVER returns or requires the
+	 * stored plaintext:
+	 *
+	 * - stored `hash_v1:` — verify the one-way hash; when the hash verifies
+	 *   but was produced with fewer iterations than the current floor, it is
+	 *   transparently rehashed at the floor;
+	 * - stored `enc_v1:` (reversibly encrypted, pre-update installs) — decrypt
+	 *   and timing-safe compare; on success the stored value is migrated to
+	 *   the hash representation in place, so the update converts every site
+	 *   on its next successful unlock with the SAME password;
+	 * - stored legacy plaintext (pre-encryption installs) — timing-safe
+	 *   compare, then migrated to the hash representation.
+	 *
+	 * @param string $attempt The typed password.
+	 * @return bool True when the attempt unlocks the white-label settings.
+	 */
+	public static function verify_whitelabel_password($attempt)
+	{
+		$attempt = (string) $attempt;
+		$stored = self::get_whitelabel_settings()['settings_password'] ?? '';
+
+		if (!is_string($stored) || $stored === '' || $attempt === '') {
+			return false;
+		}
+
+		if (self::is_whitelabel_password_hash($stored)) {
+			if (!self::verify_whitelabel_password_hash($attempt, $stored)) {
+				return false;
+			}
+			$iterations = self::whitelabel_password_hash_iterations($stored);
+			if ($iterations > 0 && $iterations < self::WHITELABEL_PW_ITERATIONS) {
+				// Rehash handling: a verified password below the current
+				// cost floor is upgraded in place.
+				self::store_whitelabel_password_hash(self::hash_whitelabel_password($attempt));
+			}
+			return true;
+		}
+
+		if (self::is_encrypted_secret($stored)) {
+			$plaintext = self::decrypt_secret($stored);
+			if ($plaintext === false || $plaintext === '') {
+				return false;
+			}
+			if (self::is_valid_whitelabel_password_representation($plaintext)) {
+				// A pre-update writer could reversibly wrap a one-way hash
+				// string (an in-request plugin file swap during an update:
+				// the old import code encrypt_secret()'d the hash-bearing
+				// JSON value). Unwrap it: verify against the inner hash and
+				// migrate the stored value to the bare hash.
+				if (!self::verify_whitelabel_password_hash($attempt, $plaintext)) {
+					return false;
+				}
+				self::store_whitelabel_password_hash($plaintext);
+				return true;
+			}
+			if (!hash_equals($plaintext, $attempt)) {
+				return false;
+			}
+			// The attempt matched a recoverable legacy representation —
+			// migrate the stored value to the one-way hash now that the
+			// plaintext has been proven once, in this request only.
+			self::store_whitelabel_password_hash(self::hash_whitelabel_password($attempt));
+			return true;
+		}
+
+		if (!hash_equals($stored, $attempt)) {
+			return false;
+		}
+
+		// The attempt matched recoverable legacy plaintext — migrate it.
+		self::store_whitelabel_password_hash(self::hash_whitelabel_password($attempt));
+		return true;
+	}
+
+	/**
+	 * Normalize a white-label settings password value for at-rest storage.
+	 *
+	 * Shared by the JSON importer, the settings save paths and the MCP
+	 * defense-in-depth: a well-formed one-way hash passes through untouched,
+	 * a legacy `enc_v1:` value keeps its legacy pass-through behavior, an
+	 * empty value stays empty, and anything else — including a malformed
+	 * prefix lookalike — is hashed one-way.
+	 *
+	 * @param mixed $value
+	 * @return string
+	 */
+	public static function normalize_whitelabel_password_for_storage($value)
+	{
+		if (!is_string($value) || $value === '') {
+			return '';
+		}
+
+		if (self::is_encrypted_secret($value)) {
+			// Legacy pass-through: pre-update sites stored the ciphertext and
+			// the filter/migration paths re-represent it when it verifies.
+			return $value;
+		}
+
+		if (self::is_valid_whitelabel_password_representation($value)) {
+			return $value;
+		}
+
+		return self::hash_whitelabel_password($value);
 	}
 
 	/**

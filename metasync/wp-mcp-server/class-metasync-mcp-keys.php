@@ -357,6 +357,64 @@ class Metasync_MCP_Keys {
 	}
 
 	/**
+	 * One key row by ID, or null when it does not exist.
+	 *
+	 * @param int $id Key row ID.
+	 * @return object|null
+	 */
+	public static function get_key($id) {
+		global $wpdb;
+
+		$id = absint($id);
+		if (!$id) {
+			return null;
+		}
+
+		$row = $wpdb->get_row($wpdb->prepare('SELECT * FROM ' . self::table_name() . ' WHERE id = %d LIMIT 1', $id)); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared -- dedicated keys table, read by primary key; table name cannot be a placeholder
+		return $row ? $row : null;
+	}
+
+	/**
+	 * Aggregate key counts for product analytics. Counts only, never rows.
+	 *
+	 * Unlike get_all_keys() this does not create the table, so it is safe to
+	 * call from a background snapshot on a site that never used the feature.
+	 *
+	 * @return array<string,int>|null Null when the table does not exist.
+	 */
+	public static function summary_counts() {
+		global $wpdb;
+
+		$table = self::table_name();
+		if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table))) !== $table) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- existence probe of the dedicated keys table
+			return null;
+		}
+
+		$rows = $wpdb->get_results('SELECT status, access_level, expires_at, last_used_at FROM ' . $table . ' LIMIT 5000'); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared -- bounded aggregate read; table name cannot be a placeholder
+		$counts = [
+			'keys_total' => 0, 'keys_active' => 0, 'keys_expired' => 0, 'keys_revoked' => 0,
+			'keys_active_full' => 0, 'keys_active_read' => 0, 'keys_active_never_used' => 0,
+			'keys_expiring_7d' => 0,
+		];
+		foreach (is_array($rows) ? $rows : [] as $row) {
+			$counts['keys_total']++;
+			$status = self::key_status($row);
+			$counts['keys_' . $status]++;
+			if ($status !== 'active') {
+				continue;
+			}
+			$counts[$row->access_level === self::ACCESS_FULL ? 'keys_active_full' : 'keys_active_read']++;
+			if (empty($row->last_used_at) || $row->last_used_at === '0000-00-00 00:00:00') {
+				$counts['keys_active_never_used']++;
+			}
+			if (!empty($row->expires_at) && strtotime($row->expires_at) < time() + (7 * DAY_IN_SECONDS)) {
+				$counts['keys_expiring_7d']++;
+			}
+		}
+		return $counts;
+	}
+
+	/**
 	 * All keys, newest first, for the admin list.
 	 *
 	 * @return array

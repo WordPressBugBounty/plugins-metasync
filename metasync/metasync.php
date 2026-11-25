@@ -15,7 +15,7 @@
  * Plugin Name:       Search Atlas SEO - OTTO AI SEO Automation for WordPress
  * Plugin URI:        https://searchatlas.com/
  * Description:       AI-powered SEO & GEO for WordPress: OTTO auto-optimizes meta, schema & content, and helps you rank on Google and in AI search.
- * Version:           2.7.7
+ * Version:           2.7.8
  * Requires at least: 6.3
  * Requires PHP:      8.1
  * Author:            Search Atlas
@@ -59,7 +59,7 @@ require_once __DIR__ . '/includes/class-metasync-seo-restore.php';
  * Start at version 1.0.0 and use SemVer - https://semver.org
  * Rename this for your plugin and update it as you release new versions.
  */
-$metasync_version = '2.7.7';
+$metasync_version = '2.7.8';
 define('METASYNC_VERSION', preg_match('/^\d+\.\d+/', $metasync_version) ? $metasync_version : '9.9.9');
 /**
  * Define the current required php version 
@@ -364,6 +364,7 @@ function deactivate_metasync()
 		// legacy plaintext->encrypted migration (an option write) here, and
 		// reports false for a stored-but-undecryptable key (rotated salts).
 		'had_api_key' => $stored_key !== '',
+		'seo_plugin' => Metasync_PostHog::active_seo_plugin(),
 	));
 }
 
@@ -505,6 +506,28 @@ function metasync_migrate_physical_sitemaps()
 }
 
 /**
+ * Consent-gated failure signal for a migration step; the caller rethrows, so
+ * behavior is unchanged. Step is a fixed label, never an exception message.
+ */
+function metasync_track_upgrade_failure($from, $to, $step)
+{
+    try {
+        // Deduped per step per day: a migration that keeps failing never stores
+        // the new version, so this runs again on every request.
+        Metasync_PostHog::get_instance(); // Registers the handler (init:1 ordering).
+        Metasync_PostHog::feature_once('plugin_upgrade_result', array(
+            'from_version' => substr((string) $from, 0, 20),
+            'to_version' => substr((string) $to, 0, 20),
+            'success' => false,
+            'failed_step' => $step,
+            'duration_bucket' => '',
+        ), 'fail:' . $step . ':' . substr((string) $from, 0, 20) . ':' . substr((string) $to, 0, 20), DAY_IN_SECONDS);
+    } catch (\Throwable $ignored) {
+        // Tracking must never mask the original failure.
+    }
+}
+
+/**
  * Check for plugin updates and run migrations if needed
  */
 function check_metasync_updates()
@@ -529,8 +552,20 @@ function check_metasync_updates()
         // (prevents overwriting admin UI changes on every version check)
         Metasync_Activator::check_whitelabel_settings_update();
 
+        // A normal WordPress.org update removes the bundled JSON file. Reapply
+        // the branding stored in the database so ZIP-installed white-label
+        // sites keep their header branding after the normal update completes.
+        Metasync_Activator::sync_plugin_file_headers(true);
+
+        $upgrade_started = microtime(true);
+
         // Run version-specific migrations first
-        MetaSync_DBMigration::run_version_migrations($current_version, $plugin_version);
+        try {
+            MetaSync_DBMigration::run_version_migrations($current_version, $plugin_version);
+        } catch (\Throwable $e) {
+            metasync_track_upgrade_failure($current_version, $plugin_version, 'version_migrations');
+            throw $e;
+        }
 
         // The developer endpoint-switching panel has been removed. Reset its
         // persisted staging mode so upgrades cannot keep routing API requests
@@ -611,10 +646,26 @@ function check_metasync_updates()
         metasync_migrate_physical_sitemaps();
 
         // Run full migration to ensure all tables are up to date
-        MetaSync_DBMigration::run_migrations();
+        try {
+            MetaSync_DBMigration::run_migrations();
+        } catch (\Throwable $e) {
+            metasync_track_upgrade_failure($current_version, $plugin_version, 'table_migrations');
+            throw $e;
+        }
         
         // Update stored version
         update_option('metasync_version', $plugin_version);
+
+        // Once per upgrade: the stored version above stops this block re-running.
+        $elapsed = microtime(true) - $upgrade_started;
+        Metasync_PostHog::get_instance(); // Registers the handler: this runs at init:1, before the analytics init.
+        Metasync_PostHog::feature('plugin_upgrade_result', array(
+            'from_version' => substr((string) $current_version, 0, 20),
+            'to_version' => substr((string) $plugin_version, 0, 20),
+            'success' => true,
+            'failed_step' => '',
+            'duration_bucket' => $elapsed < 1 ? 'under_1s' : ($elapsed < 5 ? '1_5s' : ($elapsed < 30 ? '5_30s' : 'over_30s')),
+        ));
         
         // Clear all cache plugins after update
         Metasync_Cache_Purge::purge_all('plugin_update');
@@ -625,7 +676,7 @@ function check_metasync_updates()
 }
 
 // Hook into WordPress init to check for updates
-add_action('init', 'check_metasync_updates', 1);
+add_action('init', 'check_metasync_updates', 3);
 
 /**
  * Handle whitelabel settings import after plugin is updated via WordPress admin
@@ -664,6 +715,7 @@ function metasync_handle_plugin_upgrade($upgrader, $hook_extra)
     $this_plugin = plugin_basename(__FILE__);
     $this_plugin_slug = dirname($this_plugin); // Get 'metasync' from 'metasync/metasync.php'
     $should_import = false;
+    $is_metasync_update = false;
 
     // Handle bulk updates
     if (isset($hook_extra['bulk']) && $hook_extra['bulk'] === true && isset($hook_extra['plugins'])) {
@@ -671,6 +723,7 @@ function metasync_handle_plugin_upgrade($upgrader, $hook_extra)
             // Match by exact path OR by plugin slug/directory
             if ($plugin === $this_plugin || dirname($plugin) === $this_plugin_slug) {
                 $should_import = true;
+                $is_metasync_update = true;
                 break;
             }
         }
@@ -682,6 +735,7 @@ function metasync_handle_plugin_upgrade($upgrader, $hook_extra)
         // Match by exact path OR by plugin slug/directory
         if ($plugin === $this_plugin || dirname($plugin) === $this_plugin_slug) {
             $should_import = true;
+            $is_metasync_update = true;
         }
     }
 
@@ -695,6 +749,7 @@ function metasync_handle_plugin_upgrade($upgrader, $hook_extra)
             // Check if destination contains our plugin slug
             if (strpos($destination, $this_plugin_slug) !== false) {
                 $should_import = true;
+                $is_metasync_update = true;
             }
         }
 
@@ -710,6 +765,12 @@ function metasync_handle_plugin_upgrade($upgrader, $hook_extra)
 
     if ($should_import) {
         Metasync_Activator::check_whitelabel_settings_update(true);
+    }
+
+    // A normal update removes the bundled settings file. Reapply branding from
+    // the database for the MetaSync plugin that was just replaced.
+    if ($is_metasync_update && $hook_extra['action'] === 'update') {
+        Metasync_Activator::sync_plugin_file_headers(true);
     }
 }
 

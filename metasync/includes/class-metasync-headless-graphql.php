@@ -207,6 +207,15 @@ class Metasync_Headless_Graphql
 
     /** @var array<int,array> Saved outer contexts for nested GraphQL calls. */
     private static $request_context_stack = array();
+    /**
+     * GraphQL object type for one sitemap entry.
+     */
+    const SITEMAP_TYPE_NAME = 'MetaSyncSitemapEntry';
+
+    /**
+     * Root field returning the sitemap as data.
+     */
+    const SITEMAP_FIELD_NAME = 'metasyncSitemap';
 
     /**
      * Hook registration into WPGraphQL's schema build.
@@ -320,6 +329,7 @@ class Metasync_Headless_Graphql
 
         try {
             self::register_type();
+            self::register_sitemap_type();
             static::register_fields();
             add_filter('graphql_connection_nodes', array(__CLASS__, 'prime_post_connection_nodes'), 10, 2);
         } catch (Throwable $e) {
@@ -490,6 +500,41 @@ class Metasync_Headless_Graphql
     }
 
     /**
+     * The sitemap entry type.
+     *
+     * Deliberately the same four values our XML carries and nothing more. The
+     * generator's entry records hold exactly `loc`, `lastmod`, `priority` and
+     * `changefreq` — no post ID, no post type — so this type is the whole of
+     * what exists rather than a subset chosen for safety.
+     *
+     * @return void
+     */
+    private static function register_sitemap_type()
+    {
+        register_graphql_object_type(self::SITEMAP_TYPE_NAME, array(
+            'description' => 'One URL from the sitemap Search Atlas generates, on the public frontend domain.',
+            'fields'      => array(
+                'loc'        => array(
+                    'type'        => 'String',
+                    'description' => 'The page URL.',
+                ),
+                'lastmod'    => array(
+                    'type'        => 'String',
+                    'description' => 'Last modification time as an ISO 8601 timestamp in UTC, ready for a <lastmod> element.',
+                ),
+                'changefreq' => array(
+                    'type'        => 'String',
+                    'description' => 'Suggested crawl frequency, e.g. daily or weekly.',
+                ),
+                'priority'   => array(
+                    'type'        => 'String',
+                    'description' => 'Relative priority from 0.0 to 1.0.',
+                ),
+            ),
+        ));
+    }
+
+    /**
      * The two entry points with no node, as root fields.
      *
      * Neither takes an argument, and that is the whole design. The rejected
@@ -531,6 +576,14 @@ class Metasync_Headless_Graphql
             array(__CLASS__, 'resolve_posts_page'),
             'SEO values resolved by Search Atlas for the blog index when a static page holds it. Null when the blog index is the front page; metasyncSeoForHomePage describes it in that case.'
         );
+
+        self::register_field(
+            self::ROOT_TYPE_NAME,
+            self::SITEMAP_FIELD_NAME,
+            array(__CLASS__, 'resolve_sitemap'),
+            'Every URL Search Atlas would publish in the XML sitemap, on the public frontend domain, so a frontend can serve a sitemap at whatever routes it uses. Returns the complete list and takes no pagination argument: our sitemap files are split purely by count, so a segment number is not a stable set of URLs. Null — as distinct from an empty list — means the list could not be produced for this request and a previously fetched copy should be kept.',
+            array('list_of' => self::SITEMAP_TYPE_NAME)
+        );
     }
 
     /**
@@ -550,13 +603,17 @@ class Metasync_Headless_Graphql
      * @param string   $field_name
      * @param callable $resolver
      * @param string   $description
+     * @param mixed    $type        GraphQL type for the field. Defaults to the
+     *                              SEO payload, which is what every node field
+     *                              returns; the sitemap field passes a list
+     *                              type instead.
      * @return void
      */
-    private static function register_field($type_name, $field_name, $resolver, $description)
+    private static function register_field($type_name, $field_name, $resolver, $description, $type = self::TYPE_NAME)
     {
         try {
             register_graphql_field($type_name, $field_name, array(
-                'type'        => self::TYPE_NAME,
+                'type'        => $type,
                 'description' => $description,
                 'resolve'     => $resolver,
             ));
@@ -847,6 +904,99 @@ class Metasync_Headless_Graphql
 
             return null;
         }
+    }
+
+    /**
+     * Resolve the sitemap root field.
+     *
+     * @return array|null
+     */
+    public static function resolve_sitemap()
+    {
+        try {
+            $entries = static::payload_for_sitemap();
+
+            # Null, not an empty list. A frontend that publishes an empty
+            # sitemap because we could not answer has de-indexed itself; one
+            # that keeps its previous copy has not.
+            if (!is_array($entries) || $entries === array()) {
+                return null;
+            }
+
+            $shaped = array();
+
+            foreach ($entries as $entry) {
+                if (!is_array($entry) || empty($entry['loc'])) {
+                    continue;
+                }
+
+                $shaped[] = self::shape_sitemap_entry($entry);
+            }
+
+            return $shaped === array() ? null : $shaped;
+        } catch (Throwable $e) {
+            self::log_failure('resolve_sitemap', $e);
+
+            return null;
+        }
+    }
+
+    /**
+     * Map one generator entry onto the GraphQL field names.
+     *
+     * Written out by hand for the same reason as {@see shape()}: the entry
+     * arrays come from the sitemap generator, and a key added there must not
+     * become part of a possibly-unauthenticated public surface by accident.
+     *
+     * @param array<string,mixed> $entry
+     * @return array<string,string|null>
+     */
+    private static function shape_sitemap_entry(array $entry)
+    {
+        return array(
+            'loc'        => (string) $entry['loc'],
+            'lastmod'    => self::format_lastmod(isset($entry['lastmod']) ? $entry['lastmod'] : ''),
+            'changefreq' => isset($entry['changefreq']) ? (string) $entry['changefreq'] : null,
+            'priority'   => isset($entry['priority']) ? (string) $entry['priority'] : null,
+        );
+    }
+
+    /**
+     * Format a stored lastmod for the wire.
+     *
+     * The generator keeps lastmod as a raw MySQL GMT datetime and formats it
+     * only while writing XML, so a frontend reading this field would otherwise
+     * receive something it could not put in a <lastmod> element.
+     *
+     * Zero and pre-epoch dates are dropped rather than formatted. Posts created
+     * programmatically often carry post_modified_gmt = '0000-00-00 00:00:00' —
+     * several page-generating plugins do this — and strtotime() turns that into
+     * a large negative number rather than false, which formats as the literal
+     * string "-0001-11-30T00:00:00+00:00". A sitemap carrying that is worse
+     * than one carrying no lastmod at all: the element is required to be a
+     * valid W3C datetime, so an invalid one risks the entry being discarded,
+     * where an absent one is simply absent.
+     *
+     * @param mixed $lastmod
+     * @return string|null
+     */
+    private static function format_lastmod($lastmod)
+    {
+        if (!is_string($lastmod) || $lastmod === '') {
+            return null;
+        }
+
+        $timestamp = strtotime($lastmod);
+
+        // `< 0`, not `<= 0`: the XML writer keeps a timestamp of exactly zero
+        // (1970-01-01T00:00:00+00:00) and this surface must answer the same
+        // as the XML for the same entry. Pre-epoch values — the large
+        // negative numbers strtotime() returns for zero-dates — still drop.
+        if ($timestamp === false || $timestamp < 0) {
+            return null;
+        }
+
+        return gmdate('Y-m-d\TH:i:s+00:00', $timestamp);
     }
 
     /**
@@ -1377,47 +1527,57 @@ class Metasync_Headless_Graphql
     }
 
     /**
+     * The sitemap's entries.
+     *
+     * The one seam that reaches outside the SEO surface, because the sitemap's
+     * URL list has a single owner already and duplicating its query logic would
+     * mean maintaining two answers to "what is in the sitemap" — with the
+     * operator's post type, taxonomy, per-post noindex and excluded-URL
+     * settings applied in both. The generator's accessor honours all of them.
+     *
+     * Typed loosely on purpose. This is a `protected static` seam that tests
+     * and any subclass may replace, so what comes back is not guaranteed to
+     * hold the generator's record shape — declaring that shape here would make
+     * the runtime guards in {@see resolve_sitemap()} read as dead code while
+     * the boundary they cover is real.
+     *
+     * @return array<int,mixed>|null
+     */
+    protected static function payload_for_sitemap()
+    {
+        if (!class_exists('Metasync_Sitemap_Generator')) {
+            return null;
+        }
+
+        # The field registers on is_enabled() so the schema stays stable
+        # while a domain is missing, but data may only be served once a
+        # frontend domain is actually configured: enabled-without-domain
+        # reads as "no answer", never as a list of WordPress backend
+        # URLs — the mode's own fail-closed contract.
+        if (!class_exists('Metasync_Headless_Config') || !Metasync_Headless_Config::is_active()) {
+            return null;
+        }
+
+        $generator = new Metasync_Sitemap_Generator();
+
+        return $generator->get_sitemap_entries();
+    }
+
+    /**
      * Map the payload onto the GraphQL field names.
      *
-     * Written out rather than derived from the payload keys so adding a field to
-     * the resolver cannot silently publish it: anything new has to be added here
-     * and to the type deliberately. On an endpoint that may have no auth gate,
-     * that is the property worth having.
+     * The mapping itself lives on the payload object —
+     * Metasync_Headless_Seo_Data::to_delivery_shape() — because the REST route
+     * serves the identical 18-field set and the two surfaces must not be able to
+     * drift apart. This stays as the funnel every resolver above already goes
+     * through, and remains the place a GraphQL-only transformation would belong.
      *
      * @param Metasync_Headless_Seo_Data $data
      * @return array
      */
     private static function shape(Metasync_Headless_Seo_Data $data)
     {
-        $schema = $data->get_schema();
-
-        return array(
-            'title'              => $data->get_title(),
-            'description'        => $data->get_description(),
-            'keywords'           => $data->get_keywords(),
-            'canonical'          => $data->get_canonical(),
-            'robots'             => $data->get_robots(),
-
-            'ogTitle'            => $data->get_og_title(),
-            'ogDescription'      => $data->get_og_description(),
-            'ogImage'            => $data->get_og_image(),
-            'ogUrl'              => $data->get_og_url(),
-            'ogType'             => (string) $data->get('og_type'),
-            'ogSiteName'         => (string) $data->get('og_site_name'),
-            'ogLocale'           => (string) $data->get('og_locale'),
-
-            'twitterCard'        => (string) $data->get('twitter_card'),
-            'twitterTitle'       => $data->get_twitter_title(),
-            'twitterDescription' => $data->get_twitter_description(),
-            'twitterImage'       => $data->get_twitter_image(),
-
-            # Null rather than "[]" when there is no graph: a frontend testing
-            # truthiness before writing a script tag should not have to know that
-            # an empty JSON array means "nothing to render".
-            'schema'             => $schema === array() ? null : wp_json_encode($schema),
-
-            'publicUrl'          => $data->get_public_url(),
-        );
+        return $data->to_delivery_shape();
     }
 
     /**

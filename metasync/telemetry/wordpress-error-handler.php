@@ -342,7 +342,9 @@ class MetaSync_WordPress_Error_Handler {
         $context = array_merge($context, array(
             'wp_url' => home_url(),
             'plugin_version' => defined('METASYNC_VERSION') ? METASYNC_VERSION : '1.0.0',
-            'plugin_name' => 'Search Engine Labs SEO (MetaSync)',
+            'plugin_name' => class_exists('Metasync')
+                ? Metasync::get_effective_plugin_name()
+                : 'Search Atlas',
             'error_timestamp' => gmdate('Y-m-d H:i:s'),
             'site_info' => array(
                 'site_title' => get_bloginfo('name'),

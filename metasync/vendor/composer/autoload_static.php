@@ -240,6 +240,7 @@ class ComposerStaticInit8e5917ee534e616253713b8104fcda43
         'Metasync_Minification_Cache' => __DIR__ . '/../..' . '/code-minification/class-minification-cache.php',
         'Metasync_Minification_Settings' => __DIR__ . '/../..' . '/code-minification/class-minification-settings.php',
         'Metasync_OpenGraph' => __DIR__ . '/../..' . '/includes/class-metasync-opengraph.php',
+        'Metasync_Otto_Analytics' => __DIR__ . '/../..' . '/otto/class-metasync-otto-analytics.php',
         'Metasync_Otto_Backstop_Sync' => __DIR__ . '/../..' . '/otto/class-metasync-otto-backstop-sync.php',
         'Metasync_Otto_Bot_Detector' => __DIR__ . '/../..' . '/otto/class-metasync-otto-bot-detector.php',
         'Metasync_Otto_Bot_Statistics_Database' => __DIR__ . '/../..' . '/otto/class-metasync-otto-bot-statistics-database.php',

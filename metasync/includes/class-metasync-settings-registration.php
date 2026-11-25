@@ -159,8 +159,7 @@ class Metasync_Settings_Registration
             if (is_array($fresh) && array_key_exists('settings_password', $fresh)) {
                 $proposed = (string) $new_value['whitelabel']['settings_password'];
                 $fresh_value = (string) $fresh['settings_password'];
-                if (Metasync::is_encrypted_secret($proposed) && !Metasync::is_encrypted_secret($fresh_value)
-                    && Metasync::decrypt_secret($proposed) === $fresh_value) {
+                if (self::proposed_password_repackages_stored_secret($proposed, $fresh_value)) {
                     return $new_value;
                 }
                 $new_value['whitelabel']['settings_password'] = $fresh['settings_password'];
@@ -182,6 +181,45 @@ class Metasync_Settings_Registration
             return $old_value;
         }
         return $new_value;
+    }
+
+    /**
+     * Decide whether a proposed settings_password value re-represents the
+     * SAME stored secret in a stronger at-rest format, and may therefore be
+     * written without the recovery authorization.
+     *
+     * Allowed upgrades (the plaintext secret is proven, never guessed):
+     *   - plaintext at rest -> enc_v1: whose decryption equals the stored value
+     *     (legacy migration);
+     *   - plaintext at rest -> hash_v1: that verifies against the stored value;
+     *   - enc_v1 at rest    -> hash_v1: that verifies against the decrypted
+     *     stored value.
+     *
+     * Anything else — including a hash of a DIFFERENT password — is rejected
+     * by the caller and swapped back to the stored value.
+     *
+     * @param string $proposed
+     * @param string $fresh_value
+     * @return bool
+     */
+    private static function proposed_password_repackages_stored_secret($proposed, $fresh_value)
+    {
+        if (Metasync::is_encrypted_secret($proposed) && !Metasync::is_encrypted_secret($fresh_value)) {
+            return Metasync::decrypt_secret($proposed) === $fresh_value;
+        }
+
+        if (Metasync::is_whitelabel_password_hash($proposed)
+            && !Metasync::is_whitelabel_password_hash($fresh_value)) {
+            $stored_plaintext = Metasync::is_encrypted_secret($fresh_value)
+                ? Metasync::decrypt_secret($fresh_value)
+                : $fresh_value;
+            if (!is_string($stored_plaintext) || $stored_plaintext === '') {
+                return false;
+            }
+            return Metasync::verify_whitelabel_password_hash($stored_plaintext, $proposed);
+        }
+
+        return false;
     }
 
     /**
@@ -1632,11 +1670,18 @@ class Metasync_Settings_Registration
             'whitelabel_settings_password',
             'Settings Password' . Metasync::get_tooltip_icon_html('whitelabel_settings_password_tooltip', 'Set a password to lock the plugin\'s white-label and settings tabs so your clients can\'t change your branding. You\'ll also need a recovery email in case you forget it.'),
             function() use ($option_key) {
-                // Decrypted for display — this field only renders after the
-                // whitelabel password gate has been passed.
-                $value = Metasync::get_whitelabel_password();
-                echo '<input type="password" name="' . esc_attr($option_key) . '[whitelabel][settings_password]" value="' . esc_attr($value) . '" size="30" autocomplete="new-password" />';
-                echo '<p class="description">Set a custom password to protect the branding settings section.</p>';
+                // Only a one-way hash of the password exists at rest, so the
+                // current value can never be prefilled. This field only
+                // renders after the whitelabel password gate has been passed.
+                // String-aware so the literal password "0" counts as set.
+                $has_password = isset(Metasync::get_whitelabel_settings()['settings_password'])
+                    && is_string(Metasync::get_whitelabel_settings()['settings_password'])
+                    && Metasync::get_whitelabel_settings()['settings_password'] !== '';
+                echo '<input type="password" name="' . esc_attr($option_key) . '[whitelabel][settings_password]" value="" size="30" autocomplete="new-password" placeholder="' . ($has_password ? 'Leave blank to keep the current password' : '') . '" />';
+                echo '<p class="description">' . ($has_password ? 'A password is set. Type a new one to change it; leave blank to keep it.' : 'Set a custom password to protect the branding settings section.') . '</p>';
+                if ($has_password) {
+                    echo '<p class="description"><label><input type="checkbox" name="' . esc_attr($option_key) . '[whitelabel][settings_password_remove]" value="1" /> Remove the settings password (disables the lock)</label></p>';
+                }
             },
             $page_slug . '_branding',
             $SECTION_METASYNC
@@ -1648,7 +1693,8 @@ class Metasync_Settings_Registration
             function() use ($option_key) {
                 $whitelabel_settings = Metasync::get_whitelabel_settings();
                 $value = $whitelabel_settings['recovery_email'] ?? '';
-                $has_password = !empty($whitelabel_settings['settings_password']);
+                $stored_password = $whitelabel_settings['settings_password'] ?? '';
+                $has_password = is_string($stored_password) && $stored_password !== '';
                 printf('<input type="email" name="%s[whitelabel][recovery_email]" value="%s" size="30" autocomplete="email" %s />', esc_attr($option_key), esc_attr($value), $has_password ? 'required' : '');
                 echo '<p class="description">Email address to receive password recovery. <strong>Required when password is set.</strong></p>';
             },
@@ -2207,12 +2253,14 @@ class Metasync_Settings_Registration
         $submitted_generation = isset($_POST['metasync_pw_reset_generation']) // phpcs:ignore WordPress.Security.NonceVerification.Missing -- sanitize callback, the caller already verified the nonce
             ? absint($_POST['metasync_pw_reset_generation']) // phpcs:ignore WordPress.Security.NonceVerification.Missing -- sanitize callback, the caller already verified the nonce
             : null;
-        // Legacy/stale forms that include a password but no reset generation
-        // must never be allowed to overwrite a newer recovery password.
+        // Legacy/stale forms that include a password or a removal request but
+        // no reset generation must never be allowed to overwrite or clear a
+        // newer recovery password.
         if (!self::$allow_recovery_password_write
             && $submitted_generation === null
-            && isset($input['whitelabel']['settings_password'])) {
-            unset($input['whitelabel']['settings_password']);
+            && (isset($input['whitelabel']['settings_password'])
+                || isset($input['whitelabel']['settings_password_remove']))) {
+            unset($input['whitelabel']['settings_password'], $input['whitelabel']['settings_password_remove']);
             add_settings_error(
                 'metasync_messages',
                 'metasync_password_generation_missing',
@@ -2645,29 +2693,69 @@ class Metasync_Settings_Registration
                 }
             }
             
-            if (isset($input['whitelabel']['settings_password'])) {
+            if (isset($input['whitelabel']['settings_password']) || isset($input['whitelabel']['settings_password_remove'])) {
                 // WordPress unslashes registered settings before invoking the
                 // sanitize callback. Preserve the resulting password exactly.
-                $password_value = (string) $input['whitelabel']['settings_password'];
-                $encrypted_password = Metasync::encrypt_secret($password_value);
-                if ($password_value === '') {
+                $password_value = isset($input['whitelabel']['settings_password']) ? (string) $input['whitelabel']['settings_password'] : '';
+                $remove_requested = !empty($input['whitelabel']['settings_password_remove']);
+                // The removal control is an instruction, not stored data.
+                unset($input['whitelabel']['settings_password_remove']);
+
+                if ($remove_requested && $password_value === '') {
+                    // Explicit removal control: clear the stored password.
                     $new_input['whitelabel']['settings_password'] = '';
-                } elseif (Metasync::is_encrypted_secret($password_value)) {
-                    // update_option() may invoke this sanitizer after the
-                    // AJAX handler has already encrypted the value. Treat
-                    // valid ciphertext as an idempotent input, not a failed
-                    // encryption attempt.
+                } elseif ($password_value === '') {
+                    // The field is never prefilled with the current password
+                    // (only its one-way hash exists), so an empty submit means
+                    // "keep the current password" — the same rule the
+                    // JavaScript save path already follows by only sending
+                    // the field when it holds a value.
+                    if (isset($existing_whitelabel['settings_password'])) {
+                        $new_input['whitelabel']['settings_password'] = $existing_whitelabel['settings_password'];
+                    }
+                } elseif (Metasync::is_valid_whitelabel_password_representation($password_value)
+                    && self::$allow_recovery_password_write) {
+                    // WordPress runs this sanitizer on EVERY
+                    // update_option('metasync_options'), not only on form
+                    // submits. Trusted in-request writers (the JSON import,
+                    // the recovery reset, the reset-restore, the early
+                    // writer and the AJAX save) hash the password BEFORE
+                    // calling update_option while holding the recovery
+                    // authorization, so their freshly salted hash must pass
+                    // through here or every one of those writes would be
+                    // reverted to the previous value.
                     $new_input['whitelabel']['settings_password'] = $password_value;
-                } elseif (Metasync::is_encrypted_secret($encrypted_password) && $encrypted_password !== $password_value) {
-                    $new_input['whitelabel']['settings_password'] = $encrypted_password;
-                } else {
+                } elseif (Metasync::is_valid_whitelabel_password_representation($password_value)
+                    && $password_value === (string) ($existing_whitelabel['settings_password'] ?? '')) {
+                    // Byte-identical to the stored representation: an
+                    // idempotent re-save, not a newly typed password. Any
+                    // OTHER representation-prefixed value is rejected below —
+                    // accepting a pasted hash verbatim would store a value
+                    // whose preimage nobody knows (permanent lock).
+                    $new_input['whitelabel']['settings_password'] = $password_value;
+                } elseif (strpos($password_value, 'hash_v1:') === 0 || strpos($password_value, 'enc_v1:') === 0) {
+                    // A typed value that only looks like a stored-format
+                    // prefix must not be persisted verbatim.
                     $new_input['whitelabel']['settings_password'] = $existing_whitelabel['settings_password'] ?? '';
                     add_settings_error(
                         'metasync_messages',
-                        'metasync_password_encryption_failed',
-                        __('Unable to securely save the password. Please choose a different password.', 'metasync'),
+                        'metasync_password_prefix_rejected',
+                        __('Unable to save this password. Please choose a different password.', 'metasync'),
                         'error'
                     );
+                } else {
+                    $hashed_password = Metasync::hash_whitelabel_password($password_value);
+                    if (Metasync::is_whitelabel_password_hash($hashed_password) && $hashed_password !== $password_value) {
+                        $new_input['whitelabel']['settings_password'] = $hashed_password;
+                    } else {
+                        $new_input['whitelabel']['settings_password'] = $existing_whitelabel['settings_password'] ?? '';
+                        add_settings_error(
+                            'metasync_messages',
+                            'metasync_password_hashing_failed',
+                            __('Unable to securely save the password. Please choose a different password.', 'metasync'),
+                            'error'
+                        );
+                    }
                 }
             } else {
                 if (isset($existing_whitelabel['settings_password'])) {
@@ -2698,7 +2786,8 @@ class Metasync_Settings_Registration
                 }
             }
 
-            $has_password = !empty($new_input['whitelabel']['settings_password']);
+            $stored_password = $new_input['whitelabel']['settings_password'] ?? '';
+            $has_password = is_string($stored_password) && $stored_password !== '';
             $has_recovery_email = !empty($new_input['whitelabel']['recovery_email']);
             if ($has_password && !$has_recovery_email) {
                 add_settings_error(
@@ -2708,6 +2797,19 @@ class Metasync_Settings_Registration
                     'error'
                 );
                 $new_input['whitelabel']['settings_password'] = '';
+            }
+
+            // "Hide Settings" only protects anything while a password exists.
+            // When this save leaves no password (explicit removal or a
+            // rejected save), mirror the AJAX path and turn the toggle off
+            // instead of leaving a no-op promise on screen. The options.php
+            // path never sanitizes hide_settings into $new_input, so read the
+            // submitted value directly; string-aware so a kept legacy
+            // plaintext "0" still counts as a set password.
+            $resolved_password = $new_input['whitelabel']['settings_password'] ?? '';
+            if (!empty($input['whitelabel']['hide_settings'])
+                && (!is_string($resolved_password) || $resolved_password === '')) {
+                $new_input['whitelabel']['hide_settings'] = 0;
             }
 
             if (isset($input['whitelabel']['access_control'])) {
@@ -3044,7 +3146,8 @@ class Metasync_Settings_Registration
         }
 
         $current_generation = (int) get_option('metasync_pw_reset_generation', 0);
-        $password_submitted = isset($_POST['metasync_options']['whitelabel']['settings_password']);
+        $password_submitted = isset($_POST['metasync_options']['whitelabel']['settings_password'])
+            || isset($_POST['metasync_options']['whitelabel']['settings_password_remove']);
         if ($password_submitted && !isset($_POST['metasync_pw_reset_generation'])) {
             $this->force_release_settings_recovery_lock();
             return wp_send_json_error(array('message' => 'A settings password update requires a current page generation. Reload the page and try again.'), 409);
@@ -3673,21 +3776,48 @@ class Metasync_Settings_Registration
                 }
             }
 
-            if (isset($whitelabel_data['settings_password'])) {
-                $password_value = (string) $whitelabel_data['settings_password'];
+            if (isset($whitelabel_data['settings_password']) || isset($whitelabel_data['settings_password_remove'])) {
+                $password_value = isset($whitelabel_data['settings_password']) ? (string) $whitelabel_data['settings_password'] : '';
 
                 $hide_settings_enabled = isset($whitelabel_data['hide_settings']) && $whitelabel_data['hide_settings'] == '1';
+                $remove_requested = !empty($whitelabel_data['settings_password_remove']);
+                // The removal control is an instruction, not stored data.
+                unset($whitelabel_data['settings_password_remove']);
 
-                if ($hide_settings_enabled && empty($password_value)) {
+                if ($remove_requested && $password_value === '') {
+                    // Explicit removal control: clear the stored password.
+                    // Keep the control in the assembled array so the
+                    // re-entrant sanitize() run (update_option applies it)
+                    // sees the removal intent instead of treating the now
+                    // empty value as "keep the current password"; the
+                    // sanitizer strips the key before persisting.
+                    $metasync_options['whitelabel']['settings_password'] = '';
+                    $metasync_options['whitelabel']['settings_password_remove'] = '1';
+                } elseif ($password_value === '') {
+                    // Empty submit keeps the current password: the field is
+                    // never prefilled (only its one-way hash exists at rest)
+                    // and the JavaScript save path follows the same rule.
                     if (isset($existing_whitelabel['settings_password'])) {
                         $metasync_options['whitelabel']['settings_password'] = $existing_whitelabel['settings_password'];
                     }
-                } elseif ($password_value === '') {
-                    $metasync_options['whitelabel']['settings_password'] = '';
+                } elseif (Metasync::is_valid_whitelabel_password_representation($password_value)
+                    && self::$allow_recovery_password_write) {
+                    // Trusted in-request writers hash before they write and
+                    // hold the recovery authorization (see the sanitize-path
+                    // comment above): this run is the re-entry through
+                    // sanitize_option_metasync_options inside update_option.
+                    $metasync_options['whitelabel']['settings_password'] = $password_value;
+                } elseif (Metasync::is_valid_whitelabel_password_representation($password_value)
+                    && $password_value === (string) ($existing_whitelabel['settings_password'] ?? '')) {
+                    // Byte-identical re-save of the stored representation.
+                    $metasync_options['whitelabel']['settings_password'] = $password_value;
+                } elseif (strpos($password_value, 'hash_v1:') === 0 || strpos($password_value, 'enc_v1:') === 0) {
+                    $metasync_options['whitelabel']['settings_password'] = $existing_whitelabel['settings_password'] ?? '';
+                    $whitelabel_errors['settings_password'] = 'Unable to save this password. Please choose a different password.';
                 } else {
-                    $encrypted_password = Metasync::encrypt_secret($password_value);
-                    if (Metasync::is_encrypted_secret($encrypted_password) && !hash_equals($password_value, $encrypted_password)) {
-                        $metasync_options['whitelabel']['settings_password'] = $encrypted_password;
+                    $hashed_password = Metasync::hash_whitelabel_password($password_value);
+                    if (Metasync::is_whitelabel_password_hash($hashed_password) && !hash_equals($password_value, $hashed_password)) {
+                        $metasync_options['whitelabel']['settings_password'] = $hashed_password;
                     } else {
                         $metasync_options['whitelabel']['settings_password'] = $existing_whitelabel['settings_password'] ?? '';
                         $whitelabel_errors['settings_password'] = 'Unable to securely save the password. Please choose a different password.';
@@ -3721,7 +3851,8 @@ class Metasync_Settings_Registration
                 }
             }
 
-            $has_password = !empty($metasync_options['whitelabel']['settings_password']);
+            $stored_password = $metasync_options['whitelabel']['settings_password'] ?? '';
+            $has_password = is_string($stored_password) && $stored_password !== '';
             $has_recovery_email = !empty($metasync_options['whitelabel']['recovery_email']);
             if ($has_password && !$has_recovery_email) {
                 $metasync_options['whitelabel']['settings_password'] = '';
@@ -3761,7 +3892,9 @@ class Metasync_Settings_Registration
                 $metasync_options['whitelabel']['access_control'] = $sanitized_access_control;
             }
 
-            if (!empty($metasync_options['whitelabel']['hide_settings']) && empty($metasync_options['whitelabel']['settings_password'])) {
+            $stored_password = $metasync_options['whitelabel']['settings_password'] ?? '';
+            if (!empty($metasync_options['whitelabel']['hide_settings'])
+                && (!is_string($stored_password) || $stored_password === '')) {
                 $metasync_options['whitelabel']['hide_settings'] = 0;
             }
 
@@ -3799,7 +3932,17 @@ class Metasync_Settings_Registration
 
             $metasync_options['whitelabel']['updated_at'] = time();
 
-            Metasync::set_option($metasync_options);
+            // The password value assembled above is the final at-rest
+            // representation (hash, '' after an explicit removal, or the
+            // kept stored value). This update_option re-enters sanitize()
+            // through the sanitize_option filter; authorize the write so
+            // the freshly salted hash passes through unchanged.
+            Metasync_Settings_Registration::authorize_recovery_password_write(true);
+            try {
+                Metasync::set_option($metasync_options);
+            } finally {
+                Metasync_Settings_Registration::authorize_recovery_password_write(false);
+            }
 
         }
 

@@ -75,7 +75,7 @@ class MCP_Tool_Create_Redirect extends MCP_Tool_Base {
                 'message' => 'Destination URL contains invalid characters (backslashes or protocol-relative hosts are not accepted).',
             ];
         }
-        if (!get_option('metasync_allow_external_redirects', 0) && !empty($destination) && wp_validate_redirect($destination, '') !== $destination) {
+        if (!get_option('metasync_allow_external_redirects', 0) && !empty($destination) && !Metasync_Redirection_Validator::is_internal_destination($destination)) {
             return [
                 'error' => 'external_destination',
                 'message' => 'Destination URL must be on this site. Enable "Allow External Redirects" in plugin settings to permit off-site redirects.',
@@ -90,10 +90,14 @@ class MCP_Tool_Create_Redirect extends MCP_Tool_Base {
         $db_ref = $db;
         $redirection_helper = new Metasync_Redirection($db_ref);
         $loop_chain = [];
-        if ($redirection_helper->would_create_loop($source_path, $destination, $loop_chain)) {
+        // The stored rule is exact-match (see pattern_type below), so the loop
+        // check evaluates that pattern.
+        if ($redirection_helper->would_create_loop($source_path, $destination, $loop_chain, null, 'exact')) {
             return [
                 'error' => 'loop_detected',
-                'chain' => $loop_chain,
+                // The walk probes placeholders with a sentinel segment; show
+                // the placeholder the caller actually sent.
+                'chain' => str_replace('metasync-loop-probe', '*', $loop_chain),
             ];
         }
 
@@ -355,7 +359,7 @@ class MCP_Tool_Update_Redirect extends MCP_Tool_Base {
                     'message' => 'Destination URL contains invalid characters (backslashes or protocol-relative hosts are not accepted).',
                 ];
             }
-            if (!get_option('metasync_allow_external_redirects', 0) && !empty($destination) && wp_validate_redirect($destination, '') !== $destination) {
+            if (!get_option('metasync_allow_external_redirects', 0) && !empty($destination) && !Metasync_Redirection_Validator::is_internal_destination($destination)) {
                 return [
                     'error' => 'external_destination',
                     'message' => 'Destination URL must be on this site. Enable "Allow External Redirects" in plugin settings to permit off-site redirects.',
@@ -386,13 +390,25 @@ class MCP_Tool_Update_Redirect extends MCP_Tool_Base {
                     $stored_sources = unserialize($redirect->sources_from, ['allowed_classes' => false]); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_unserialize
                 }
                 if (is_array($stored_sources)) {
+                    // Row-level fallback the same way the matcher resolves it.
+                    $row_pattern_type = isset($redirect->pattern_type) && $redirect->pattern_type
+                        ? $redirect->pattern_type
+                        : 'exact';
                     foreach ($stored_sources as $stored_key => $stored_value) {
                         $source = is_int($stored_key) ? (string) $stored_value : (string) $stored_key;
+                        // Per-source type wins when it is a valid match type
+                        // (the sources_from map stores type strings); numeric
+                        // legacy rows fall back to the row-level type.
+                        $per_source_type = is_string($stored_value) && in_array($stored_value, ['exact', 'contain', 'start', 'end', 'wildcard', 'regex'], true)
+                            ? $stored_value
+                            : $row_pattern_type;
                         $loop_chain = [];
-                        if ($redirection_helper->would_create_loop($source, $destination, $loop_chain)) {
+                        if ($redirection_helper->would_create_loop($source, $destination, $loop_chain, null, $per_source_type, isset($redirect->regex_pattern) ? $redirect->regex_pattern : null)) {
                             return [
                                 'error' => 'loop_detected',
-                                'chain' => $loop_chain,
+                                // The walk probes placeholders with a sentinel segment; show
+                                // the placeholder the caller actually sent.
+                                'chain' => str_replace('metasync-loop-probe', '*', $loop_chain),
                             ];
                         }
                     }

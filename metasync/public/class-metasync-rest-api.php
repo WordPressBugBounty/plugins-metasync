@@ -187,11 +187,20 @@ class Metasync_Rest_Api
 		}
 
 		// Only intervene for our own namespace; preserve the JWT plugin's
-		// behaviour for every other (core/third-party) route.
+		// behaviour for every other (core/third-party) route. Case-insensitive,
+		// like the router itself (@^route$@i).
 		$route = $request->get_route();
 		$prefix = '/' . self::namespace;
-		if (strpos($route, $prefix . '/') !== 0 && $route !== $prefix) {
+		if (stripos($route, $prefix . '/') !== 0 && strcasecmp($route, $prefix) !== 0) {
 			return $result;
+		}
+
+		// The read-only headless SEO routes are anonymously readable by design,
+		// exactly like the GraphQL delivery of the same payload — the anonymous
+		// frontend they exist for carries no API key. Narrow by method and exact
+		// route so every other route keeps the site's restriction.
+		if ($this->is_headless_seo_read_request($route, $request->get_method())) {
+			return null;
 		}
 
 		// Clear the error only when our own API key validates, so MetaSync's
@@ -248,10 +257,18 @@ class Metasync_Rest_Api
 		}
 
 		// Only intervene for our own namespace, so the site's restriction still
-		// applies to core and third-party routes.
+		// applies to core and third-party routes. Case-insensitive, like the
+		// router itself (@^route$@i).
 		$prefix = '/' . self::namespace;
-		if (strpos($route, $prefix . '/') !== 0 && $route !== $prefix) {
+		if (stripos($route, $prefix . '/') !== 0 && strcasecmp($route, $prefix) !== 0) {
 			return $result;
+		}
+
+		// Same anonymous-read carve-out for the headless SEO routes as in
+		// allow_metasync_rest_auth above; the request method comes from the
+		// globals because this filter receives no request object.
+		if ($this->is_headless_seo_read_request($route, $this->current_request_method())) {
+			return null;
 		}
 
 		if ($this->request_has_valid_api_key($route)) {
@@ -296,6 +313,71 @@ class Metasync_Rest_Api
 		}
 
 		return '/' . ltrim(substr($path, $pos + strlen($needle)), '/');
+	}
+
+	/**
+	 * The current request method, uppercased, for filters that receive no
+	 * WP_REST_Request.
+	 *
+	 * @return string E.g. "GET", or '' when unavailable (CLI).
+	 */
+	private function current_request_method()
+	{
+		return isset($_SERVER['REQUEST_METHOD'])
+			? strtoupper((string) wp_unslash($_SERVER['REQUEST_METHOD']))
+			: '';
+	}
+
+	/**
+	 * Whether this is an anonymous read of a headless SEO route.
+	 *
+	 * The REST lockdown rescue filters clear a site-wide restriction only for
+	 * holders of the plugin API key — the right default for every write route.
+	 * The six read-only SEO routes are the deliberate exception: they exist so
+	 * an anonymous headless frontend can fetch the same SEO payload the
+	 * WPGraphQL delivery serves it without any credential, and a headless site
+	 * that locks REST down (common exactly there, since the frontend never
+	 * touches REST) would otherwise 401 the very requests this route set was
+	 * built for.
+	 *
+	 * Kept as narrow as the promise: headless mode must be enabled (the routes
+	 * do not even exist otherwise — the carve-out cannot widen the surface by a
+	 * single route), the method must be a read (GET/HEAD), and the route must
+	 * match one of the six exact shapes the registrar registers — letter case
+	 * aside, because core dispatches routes case-insensitively — so no other
+	 * path in this namespace is affected.
+	 *
+	 * @param string $route  Route path with a leading slash.
+	 * @param string $method Request method, any case.
+	 * @return bool
+	 */
+	private function is_headless_seo_read_request($route, $method)
+	{
+		if (!in_array(strtoupper((string) $method), array('GET', 'HEAD'), true)) {
+			return false;
+		}
+
+		if (!class_exists('Metasync_Headless_Config') || !Metasync_Headless_Config::is_enabled()) {
+			return false;
+		}
+
+		// WP_REST_Server::dispatch matches route patterns case-insensitively
+		// (@^route$@i), so the carve-out follows the router's letter case: a
+		// case-variant URL serves on an open site and must not stay locked
+		// down under a lockdown.
+		$prefix = '/' . self::namespace . '/';
+		if (stripos($route, $prefix) !== 0) {
+			return false;
+		}
+
+		$path = substr($route, strlen($prefix));
+
+		if (strcasecmp($path, 'seo/home') === 0 || strcasecmp($path, 'seo/posts-page') === 0) {
+			return true;
+		}
+
+		return (bool) preg_match('#^seo/(post|term|author)/\d+$#i', $path)
+			|| (bool) preg_match('#^seo/post-type/[A-Za-z0-9_-]+$#i', $path);
 	}
 
 	/**
@@ -784,6 +866,311 @@ class Metasync_Rest_Api
 
 		# Support Token Authentication endpoint
 
+		$this->maybe_register_headless_seo_routes();
+	}
+
+
+	/**
+	 * Register the headless SEO routes when headless mode is enabled.
+	 *
+	 * The read-only, publicly readable REST delivery of the resolved SEO
+	 * payload, for headless frontends that do not run WPGraphQL. Gated exactly
+	 * like the GraphQL delivery: with the mode off the routes do not exist and
+	 * this file's behaviour is byte-identical to a site without them.
+	 *
+	 * The class_exists leg is the update-window case: this class and the
+	 * headless config class are separate files in the same auto-update, and
+	 * WordPress copies them one at a time. A request landing between the two
+	 * copies must degrade to the no-headless path rather than fatal on every
+	 * REST request.
+	 *
+	 * @return void
+	 */
+	private function maybe_register_headless_seo_routes()
+	{
+		if (!class_exists('Metasync_Headless_Config') || !Metasync_Headless_Config::is_enabled()) {
+			return;
+		}
+
+		# Read-only lookup routes, one per surface entry point. The path
+		# segments constrain the arguments (digits for ids, post-type-name
+		# characters for the type), so the callbacks receive values already
+		# narrowed to a shape the surface can consume.
+		$routes = array(
+			array('seo/post/(?P<id>\d+)', 'get_headless_seo_post'),
+			array('seo/term/(?P<id>\d+)', 'get_headless_seo_term'),
+			array('seo/author/(?P<id>\d+)', 'get_headless_seo_author'),
+			array('seo/post-type/(?P<post_type>[A-Za-z0-9_-]+)', 'get_headless_seo_post_type'),
+			array('seo/home', 'get_headless_seo_home'),
+			array('seo/posts-page', 'get_headless_seo_posts_page'),
+		);
+
+		foreach ($routes as $route) {
+			register_rest_route(
+				$this::namespace,
+				$route[0],
+				array(
+					array(
+						'methods' => 'GET',
+						'callback' => array($this, $route[1]),
+						# Public read, matching the WPGraphQL delivery (which has
+						# no auth gate) and the other public GET endpoints in this
+						# file. Only render-facing values are served; the surface
+						# itself refuses non-public objects.
+						'permission_callback' => '__return_true' // Public access
+					),
+					'schema' => array($this, 'get_headless_seo_schema'),
+				)
+			);
+		}
+	}
+
+	/**
+	 * SEO payload for one post, over REST.
+	 *
+	 * @param WP_REST_Request $request
+	 * @return WP_REST_Response|WP_Error
+	 */
+	public function get_headless_seo_post($request)
+	{
+		return $this->headless_seo_response('post', (int) $request->get_param('id'));
+	}
+
+	/**
+	 * SEO payload for one taxonomy term archive, over REST.
+	 *
+	 * @param WP_REST_Request $request
+	 * @return WP_REST_Response|WP_Error
+	 */
+	public function get_headless_seo_term($request)
+	{
+		return $this->headless_seo_response('term', (int) $request->get_param('id'));
+	}
+
+	/**
+	 * SEO payload for one author archive, over REST.
+	 *
+	 * @param WP_REST_Request $request
+	 * @return WP_REST_Response|WP_Error
+	 */
+	public function get_headless_seo_author($request)
+	{
+		return $this->headless_seo_response('author', (int) $request->get_param('id'));
+	}
+
+	/**
+	 * SEO payload for one post type's archive, over REST.
+	 *
+	 * `post` is answered by the blog index entry point, mirroring the GraphQL
+	 * ContentType routing: the surface refuses `post` as an archive type (its
+	 * listing is the blog index), and the two delivery surfaces must not
+	 * disagree on the same question.
+	 *
+	 * @param WP_REST_Request $request
+	 * @return WP_REST_Response|WP_Error
+	 */
+	public function get_headless_seo_post_type($request)
+	{
+		$post_type = (string) $request->get_param('post_type');
+
+		return $this->headless_seo_response($post_type === 'post' ? 'blog_index' : 'post_type', $post_type);
+	}
+
+	/**
+	 * SEO payload for the site front page, over REST.
+	 *
+	 * @return WP_REST_Response|WP_Error
+	 */
+	public function get_headless_seo_home()
+	{
+		return $this->headless_seo_response('home', '');
+	}
+
+	/**
+	 * SEO payload for the blog index when a static page holds it, over REST.
+	 *
+	 * @return WP_REST_Response|WP_Error
+	 */
+	public function get_headless_seo_posts_page()
+	{
+		return $this->headless_seo_response('posts_page', '');
+	}
+
+	/**
+	 * Serve one headless SEO request, fail-closed.
+	 *
+	 * Every headless SEO callback funnels through here so the failure shape is
+	 * one answer rather than six: a payload the surface refused or could not
+	 * produce, and anything that threw mid-resolution, all become the same 404 —
+	 * the REST analogue of the GraphQL field resolving to null, which withholds
+	 * the data rather than exposing an error to the caller. Never a 500, never
+	 * a partial payload.
+	 *
+	 * Shaping runs inside the guard, not after it: the payload class and this
+	 * one are separate files in the same auto-update, and a request landing
+	 * between the two copies must degrade to the 404, not fatal on an undefined
+	 * method. (The registration gate defends the same window against a missing
+	 * config class; this defends it against a stale payload class.)
+	 *
+	 * @param string $kind  Which surface entry point: post, term, author,
+	 *                      post_type, blog_index, home or posts_page.
+	 * @param mixed  $param Route argument already narrowed by the path regex.
+	 * @return WP_REST_Response|WP_Error
+	 */
+	private function headless_seo_response($kind, $param)
+	{
+		try {
+			$payload = $this->headless_seo_payload($kind, $param);
+			$data = $payload instanceof Metasync_Headless_Seo_Data ? $payload->to_delivery_shape() : null;
+		} catch (Throwable $e) {
+			$this->log_headless_seo_failure($kind, $e);
+			$data = null;
+		}
+
+		if ($data === null) {
+			return new WP_Error(
+				'rest_seo_not_found',
+				esc_html__('No SEO payload is available for this object.', 'metasync'),
+				array('status' => 404)
+			);
+		}
+
+		return rest_ensure_response($data);
+	}
+
+	/**
+	 * Resolve the payload for one headless SEO request.
+	 *
+	 * The single point where the REST transport meets the resolver surface, one
+	 * case per surface entry point. No resolution logic lives here — the surface
+	 * owns precedence, visibility and URL rehosting, and refusing non-public or
+	 * unknown objects is its job, returning null for both. Which entry point a
+	 * route names is decided by the callback above, not here, so the routing
+	 * stays observable from outside this class.
+	 *
+	 * @param string $kind  Which surface entry point: post, term, author,
+	 *                      post_type, blog_index, home or posts_page.
+	 * @param mixed  $param Post/term/user id or post type name.
+	 * @return Metasync_Headless_Seo_Data|null
+	 */
+	protected function headless_seo_payload($kind, $param)
+	{
+		switch ($kind) {
+			case 'post':
+				return Metasync_Headless_Seo_Surface::for_post((int) $param);
+			case 'term':
+				return Metasync_Headless_Seo_Surface::for_term((int) $param);
+			case 'author':
+				return Metasync_Headless_Seo_Surface::for_author((int) $param);
+			case 'post_type':
+				return Metasync_Headless_Seo_Surface::for_post_type_archive($param);
+			case 'blog_index':
+				return Metasync_Headless_Seo_Surface::for_blog_index();
+			case 'home':
+				return Metasync_Headless_Seo_Surface::for_home_page();
+			case 'posts_page':
+				return Metasync_Headless_Seo_Surface::for_posts_page();
+		}
+
+		return null;
+	}
+
+	/**
+	 * Record a headless SEO REST failure without surfacing it to the caller.
+	 *
+	 * Wrapped for the same reason the GraphQL delivery wraps its logging: this
+	 * runs inside a catch block, and a logger that fails would send the original
+	 * exception straight on as a 500 — the one thing this route set must never
+	 * do. Losing a log line is survivable; withholding the payload is the
+	 * intended behaviour, breaking the request is not.
+	 *
+	 * @param string    $kind Which route failed.
+	 * @param Throwable $e
+	 * @return void
+	 */
+	private function log_headless_seo_failure($kind, $e)
+	{
+		try {
+			if (!class_exists('Metasync_Error_Logger')) {
+				return;
+			}
+
+			Metasync_Error_Logger::log(
+				Metasync_Error_Logger::CATEGORY_HEADLESS_DELIVERY,
+				Metasync_Error_Logger::SEVERITY_WARNING,
+				'Headless REST SEO route failed for ' . $kind,
+				array(
+					'kind'      => $kind,
+					'exception' => $e->getMessage(),
+				)
+			);
+		} catch (Throwable $ignored) {
+			return;
+		}
+	}
+
+	/**
+	 * The response schema for the headless SEO routes.
+	 *
+	 * Describes the 18-field public delivery shape the routes serve — the same
+	 * set the WPGraphQL metasyncSeo field exposes — so an OPTIONS request or
+	 * schema explorer sees what the routes actually return rather than the
+	 * generic post schema the write endpoints use.
+	 *
+	 * @return array
+	 */
+	public function get_headless_seo_schema()
+	{
+		$string_field = static function ($description) {
+			return array(
+				'description' => $description,
+				'type'        => 'string',
+				'context'     => array('view'),
+				'readonly'    => true,
+			);
+		};
+
+		$fields = array(
+			'title'              => 'Document title.',
+			'description'        => 'Meta description.',
+			'keywords'           => 'Focus keyword or keywords.',
+			'canonical'          => 'Canonical URL, on the public frontend domain.',
+			'robots'             => 'Robots directives, ready for a meta robots tag.',
+			'ogTitle'            => 'og:title.',
+			'ogDescription'      => 'og:description.',
+			'ogImage'            => 'og:image URL.',
+			'ogUrl'              => 'og:url. Always the same value as canonical.',
+			'ogType'             => 'og:type.',
+			'ogSiteName'         => 'og:site_name.',
+			'ogLocale'           => 'og:locale.',
+			'twitterCard'        => 'twitter:card type.',
+			'twitterTitle'       => 'twitter:title.',
+			'twitterDescription' => 'twitter:description.',
+			'twitterImage'       => 'twitter:image URL.',
+		);
+
+		$properties = array();
+		foreach ($fields as $name => $description) {
+			$properties[$name] = $string_field($description);
+		}
+
+		# schema then publicUrl, in the exact order the delivery shape emits
+		# them, so the route schema reads like the response it describes.
+		$properties['schema'] = array(
+			'description' => 'JSON-LD for this object, serialised. Render verbatim inside an application/ld+json script tag.',
+			'type'        => array('string', 'null'),
+			'context'     => array('view'),
+			'readonly'    => true,
+		);
+
+		$properties['publicUrl'] = $string_field('URL this object is served from on the public frontend.');
+
+		return array(
+			'$schema'    => 'http://json-schema.org/draft-04/schema#',
+			'title'      => 'metasync_headless_seo',
+			'type'       => 'object',
+			'properties' => $properties,
+		);
 	}
 
 

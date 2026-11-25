@@ -174,9 +174,10 @@ final class Metasync_Seo_Precedence
     /**
      * The customer's focus keyword, moved by the same global priority setting.
      *
-     * Unlike the pair above this key has no persisted-OTTO twin: OTTO's own
-     * keyword lives only in its staging key, so there is no second
-     * SOURCE_METASYNC-labelled tier to keep clear of. The one caveat is the
+     * Like the pair above this key has a persisted-OTTO twin —
+     * KEY_PERSISTED_OTTO_KEYWORD — so under "prioritize OTTO" the customer's
+     * value drops below both OTTO tiers. See persisted_key_for() for the one
+     * map that keeps the pairing straight. The one caveat is the
      * meta_keywords persistence flag, which copies OTTO's value straight into
      * this key — a copy the chain cannot tell apart from typed input. See
      * demote_custom_tier().
@@ -388,12 +389,7 @@ final class Metasync_Seo_Precedence
         // description share the old behaviour; the keyword field has its own
         // persisted key so the persistence flag no longer writes onto the
         // customer tier.
-        $persisted_keys = [
-            self::FIELD_TITLE         => self::KEY_PERSISTED_OTTO_TITLE,
-            self::FIELD_DESCRIPTION   => self::KEY_PERSISTED_OTTO_DESC,
-            self::FIELD_FOCUS_KEYWORD => self::KEY_PERSISTED_OTTO_KEYWORD,
-        ];
-        $persisted_key = $persisted_keys[$field] ?? '';
+        $persisted_key = self::persisted_key_for($field);
 
         foreach ($chain as $key => $source) {
             // A tier labelled OTTO is OTTO's on either object type. The
@@ -427,6 +423,31 @@ final class Metasync_Seo_Precedence
         }
 
         return self::demote_custom_tier($chain, $field, $object_type, $options);
+    }
+
+    /**
+     * The persisted-OTTO tier's meta key for a field that carries one.
+     *
+     * One table, consulted by every site that needs it: the chain filter that
+     * classifies the tier as OTTO's on a post, is_otto_value()'s credit test,
+     * and demote_custom_tier()'s insertion anchor. The anchor used to restate
+     * this knowledge as a title/description ternary, silently fell through to
+     * the description key for the focus keyword — a key that never appears in
+     * the keyword chain — and the demoted customer keyword landed above the
+     * persisted OTTO tier. The table is the fix and the guard against the same
+     * drift recurring.
+     *
+     * @param string $field
+     * @return string '' when the field carries no persisted tier.
+     */
+    private static function persisted_key_for($field) {
+        $persisted_keys = [
+            self::FIELD_TITLE         => self::KEY_PERSISTED_OTTO_TITLE,
+            self::FIELD_DESCRIPTION   => self::KEY_PERSISTED_OTTO_DESC,
+            self::FIELD_FOCUS_KEYWORD => self::KEY_PERSISTED_OTTO_KEYWORD,
+        ];
+
+        return $persisted_keys[$field] ?? '';
     }
 
     /**
@@ -501,9 +522,7 @@ final class Metasync_Seo_Precedence
         $custom_source = $chain[$custom_key];
         $rebuilt       = [];
 
-        $persisted_key = $field === self::FIELD_TITLE
-            ? self::KEY_PERSISTED_OTTO_TITLE
-            : self::KEY_PERSISTED_OTTO_DESC;
+        $persisted_key = self::persisted_key_for($field);
         $anchor_keys   = array_key_exists($persisted_key, $chain)
             ? [$otto_key, $persisted_key]
             : [$otto_key];
@@ -571,6 +590,10 @@ final class Metasync_Seo_Precedence
     /**
      * The ordered meta keys for a field, highest tier first.
      *
+     * This does NOT apply the per-post OTTO stand-down default — pass an
+     * explicit 'include_otto' option, or call keys_for() with the object id to
+     * get the toggle consulted the same way resolve() does.
+     *
      * @param string $field
      * @param string $object_type
      * @param array  $options
@@ -578,6 +601,54 @@ final class Metasync_Seo_Precedence
      */
     public static function keys($field, $object_type = self::TYPE_POST, array $options = []) {
         return array_keys(self::chain($field, $object_type, $options));
+    }
+
+    /**
+     * The ordered meta keys for a field, with the OTTO stand-down default applied.
+     *
+     * For consumers that already hold the object's meta in memory and only need
+     * the order to walk it in — the headless SEO surface reads every post's meta
+     * once and resolves every field out of that array, so a resolver that went
+     * back to get_post_meta() per field would break its one-pass contract and
+     * its test seams. The order this returns is exactly the order resolve()
+     * walks, including the per-post "Disable OTTO" toggle and the global
+     * seo_priority demotion, because both are applied by chain().
+     *
+     * @param int    $object_id
+     * @param string $field
+     * @param string $object_type
+     * @param array  $options     See chain().
+     * @return string[] Empty when the object id is unusable.
+     */
+    public static function keys_for($object_id, $field, $object_type = self::TYPE_POST, array $options = []) {
+        $object_id = (int) $object_id;
+
+        if ($object_id <= 0) {
+            return [];
+        }
+
+        return self::keys($field, $object_type, self::otto_default($object_id, $object_type, $options));
+    }
+
+    /**
+     * Apply resolve()'s include_otto default to a caller's options.
+     *
+     * When 'include_otto' is not given it is answered from the per-post
+     * "Disable OTTO" toggle: with OTTO switched off its stored suggestion is
+     * dead data, and serving it would leak SEO OTTO has stood down from. The
+     * rule lives here once so resolve() and keys_for() cannot drift apart.
+     *
+     * @param int    $object_id
+     * @param string $object_type
+     * @param array  $options
+     * @return array
+     */
+    private static function otto_default($object_id, $object_type, array $options) {
+        if (!array_key_exists('include_otto', $options) && $object_type === self::TYPE_POST) {
+            $options['include_otto'] = !self::otto_is_disabled($object_id);
+        }
+
+        return $options;
     }
 
     /**
@@ -602,9 +673,7 @@ final class Metasync_Seo_Precedence
             return $empty;
         }
 
-        if (!array_key_exists('include_otto', $options) && $object_type === self::TYPE_POST) {
-            $options['include_otto'] = !self::otto_is_disabled($object_id);
-        }
+        $options = self::otto_default($object_id, $object_type, $options);
 
         foreach (self::chain($field, $object_type, $options) as $key => $source) {
             $value = self::read($object_id, $object_type, $key);
@@ -649,12 +718,7 @@ final class Metasync_Seo_Precedence
 
         // Only the persisted tier is ambiguous, and only on a post: on a term
         // the same key holds a deliberately-set value that is not OTTO's.
-        $persisted_map = [
-            self::FIELD_TITLE         => self::KEY_PERSISTED_OTTO_TITLE,
-            self::FIELD_DESCRIPTION   => self::KEY_PERSISTED_OTTO_DESC,
-            self::FIELD_FOCUS_KEYWORD => self::KEY_PERSISTED_OTTO_KEYWORD,
-        ];
-        $persisted = $persisted_map[$field] ?? '';
+        $persisted = self::persisted_key_for($field);
 
         if ($persisted === '' || $resolved['key'] !== $persisted) {
             return false;

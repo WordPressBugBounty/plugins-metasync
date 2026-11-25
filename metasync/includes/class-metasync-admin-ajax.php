@@ -95,13 +95,13 @@ class Metasync_Admin_Ajax
         }
     }
 
-    private function persist_recovery_password($encrypted)
+    private function persist_recovery_password($stored_representation)
     {
         for ($attempt = 0; $attempt < 3; $attempt++) {
             $options = Metasync::get_option();
             if (!is_array($options)) $options = array();
             if (!isset($options['whitelabel']) || !is_array($options['whitelabel'])) $options['whitelabel'] = array();
-            $options['whitelabel']['settings_password'] = $encrypted;
+            $options['whitelabel']['settings_password'] = $stored_representation;
             Metasync_Settings_Registration::authorize_recovery_password_write(true);
             try {
                 $saved = Metasync::set_option($options);
@@ -110,7 +110,7 @@ class Metasync_Admin_Ajax
             }
             if ($saved) {
                 $stored = Metasync::get_option('whitelabel');
-                if (is_array($stored) && isset($stored['settings_password']) && hash_equals((string) $encrypted, (string) $stored['settings_password'])) return true;
+                if (is_array($stored) && isset($stored['settings_password']) && hash_equals((string) $stored_representation, (string) $stored['settings_password'])) return true;
             }
         }
         return false;
@@ -384,6 +384,12 @@ class Metasync_Admin_Ajax
         }
 
         update_option('metasync_options', $options);
+
+        // One event per step per site (14-day dedupe covers re-saves and
+        // back/forward). Only the clamped step number leaves the site.
+        if ($step >= 1 && $step <= 10) {
+            Metasync_PostHog::feature_once('setup_wizard_step', array('step' => $step), 'step:' . $step, 14 * DAY_IN_SECONDS);
+        }
 
         wp_send_json_success(array('message' => 'Progress saved'));
     }
@@ -909,7 +915,9 @@ class Metasync_Admin_Ajax
                 'site_title' => sanitize_text_field(get_bloginfo('name')),
                 'admin_email' => sanitize_email(get_bloginfo('admin_email')),
                 'plugin_version' => defined('METASYNC_VERSION') ? METASYNC_VERSION : '1.0.0',
-                'plugin_name' => 'Search Engine Labs SEO (MetaSync)',
+                'plugin_name' => class_exists('Metasync')
+                    ? Metasync::get_effective_plugin_name()
+                    : 'Search Atlas',
                 'wordpress_version' => get_bloginfo('version'),
                 'php_version' => PHP_VERSION,
                 'active_theme' => $theme_name,
@@ -1202,7 +1210,7 @@ class Metasync_Admin_Ajax
                     $error = 'Password must be at least 8 characters long.';
                 } elseif (!hash_equals($password, $confirm)) {
                     $error = 'Passwords do not match.';
-                } elseif (strpos($password, 'enc_v1:') === 0) {
+                } elseif (strpos($password, 'enc_v1:') === 0 || strpos($password, 'hash_v1:') === 0) {
                     $error = 'Unable to save this password. Please choose a different password.';
                 } else {
                     // add_option is an atomic insert in WordPress; it closes the
@@ -1233,15 +1241,17 @@ class Metasync_Admin_Ajax
                             return;
                         }
                         {
-                            $encrypted = Metasync::encrypt_secret($password);
-                            if (!Metasync::is_encrypted_secret($encrypted) || $encrypted === $password) {
+                            // Store only the one-way hash: nothing recoverable
+                            // may exist at rest for this password.
+                            $hashed = Metasync::hash_whitelabel_password($password);
+                            if (!Metasync::is_whitelabel_password_hash($hashed) || $hashed === $password) {
                                 $error = 'Unable to securely save this password. Please try again later.';
                             } elseif (!update_option('metasync_pw_reset_generation', $generation + 1, false)) {
                                 $error = 'Unable to prepare the password reset. Please try again later.';
                             /** @phpstan-ignore-next-line booleanNot.alwaysFalse */
                             } elseif (!Metasync_Auth_Manager::revoke_all_access('whitelabel')) {
                                 $error = 'Unable to revoke existing access. Please try again later.';
-                            } elseif (!$this->persist_recovery_password($encrypted)) {
+                            } elseif (!$this->persist_recovery_password($hashed)) {
                                 $error = 'Unable to save the new password. Please try again later.';
                             /** @phpstan-ignore-next-line booleanNot.alwaysFalse */
                             } elseif (!Metasync_Auth_Manager::revoke_all_access('whitelabel')) {
@@ -1249,6 +1259,11 @@ class Metasync_Admin_Ajax
                             } elseif (!delete_transient($transient_key)) {
                                 $error = 'Unable to consume this recovery link. Please try again later.';
                             } else {
+                                // A completed reset must not leave the unlock
+                                // gate throttled for the user who just proved
+                                // ownership via the recovery email link.
+                                delete_transient('metasync_wl_gate_user_' . get_current_user_id());
+                                delete_transient('metasync_wl_gate_site');
                                 $success = true;
                             }
                         }
@@ -1380,6 +1395,11 @@ class Metasync_Admin_Ajax
                 require_once plugin_dir_path(dirname(__FILE__)) . 'includes/class-metasync-whitelabel-preservation.php';
             }
             $export_payload = Metasync_Whitelabel_Preservation::build_whitelabel_export_data();
+            if (!Metasync_Whitelabel_Preservation::export_api_available()) {
+                // Stale in-memory classes after a mid-request plugin update:
+                // never ship a half-built or recoverable export.
+                wp_die('Reload the page and try the export again.');
+            }
             $whitelabel_settings = $export_payload['whitelabel_settings'];
             $whitelabel_related_general = $export_payload['general_settings'];
             

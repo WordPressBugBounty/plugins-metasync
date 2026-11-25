@@ -136,13 +136,25 @@ class Metasync_Whitelabel_Preservation
             $options['whitelabel'] = array_merge($options['whitelabel'], $whitelabel);
             $options['whitelabel']['restored_at'] = time();
 
-            // The settings password may arrive as plaintext (from a ZIP export
-            // payload) or as the encrypted ciphertext captured before a reset.
-            // encrypt_secret() short-circuits on an already-encrypted value, so
-            // running it here is a no-op for the reset path and a re-encrypt for
-            // the import path — the password is always stored encrypted at rest.
-            if (!empty($options['whitelabel']['settings_password']) && is_string($options['whitelabel']['settings_password'])) {
-                $options['whitelabel']['settings_password'] = Metasync::encrypt_secret($options['whitelabel']['settings_password']);
+            // The settings password may arrive as a one-way hash (from a ZIP
+            // export payload or a post-migration reset capture), as the
+            // enc_v1 ciphertext captured before a legacy reset, or as legacy
+            // plaintext from a pre-update capture. normalize keeps hash and
+            // ciphertext values untouched and hashes plaintext one-way — the
+            // password is never stored in a recoverable form from here.
+            // The string-aware check keeps the literal password "0" flowing
+            // through the normalizer like any other password. The captured
+            // at-rest value is already a stored representation, so a stale
+            // in-memory Metasync class mid-update passes it through verbatim
+            // (restoring branding is the must; re-representation is a
+            // nice-to-have the next request completes).
+            if (isset($options['whitelabel']['settings_password'])
+                && is_string($options['whitelabel']['settings_password'])
+                && $options['whitelabel']['settings_password'] !== '') {
+                /** @phpstan-ignore-next-line function.alreadyNarrowedType -- stale-class guard */
+                if (method_exists('Metasync', 'normalize_whitelabel_password_for_storage')) {
+                    $options['whitelabel']['settings_password'] = Metasync::normalize_whitelabel_password_for_storage($options['whitelabel']['settings_password']);
+                }
             }
         }
 
@@ -160,7 +172,8 @@ class Metasync_Whitelabel_Preservation
         // write as a conflict and swaps it back to the stored value. Mirror the
         // JSON import's persist path: take the lock and authorise the write for
         // the duration of the save.
-        $carries_password = !empty($options['whitelabel']['settings_password']);
+        $stored_password = $options['whitelabel']['settings_password'] ?? '';
+        $carries_password = is_string($stored_password) && $stored_password !== '';
         $lock_owner = '';
         if ($carries_password) {
             if (!class_exists('Metasync_Admin_Ajax')) {
@@ -198,9 +211,10 @@ class Metasync_Whitelabel_Preservation
         // The whitelabel blob and every general branding key we restored must
         // be present in the stored option. A failed update_option leaves the
         // pre-restore value behind, so this catches a silent write failure.
-        // The settings_password is intentionally re-encrypted during restore,
-        // so it is verified separately below against the written value rather
-        // than against the (possibly-plaintext) source value.
+        // The settings_password is intentionally re-represented during
+        // restore (hash passthrough or one-way hashing), so it is verified
+        // separately below against the written value rather than against the
+        // (possibly-plaintext) source value.
         if (!empty($whitelabel)) {
             if (!isset($stored['whitelabel']) || !is_array($stored['whitelabel'])) {
                 return false;
@@ -244,8 +258,8 @@ class Metasync_Whitelabel_Preservation
      *
      * The returned array has the exact shape the JSON importer consumes:
      *   - 'whitelabel_settings': the whitelabel blob, with the settings
-     *     password exported as plaintext (so it can be re-encrypted on the
-     *     destination site's salts);
+     *     password exported ONLY as its salted, slow, one-way hash
+     *     representation (never plaintext or reversibly encrypted material);
      *   - 'general_settings': the general branding keys only.
      *
      * No API credentials (apikey / searchatlas_api_key / otto_pixel_uuid / …)
@@ -254,16 +268,71 @@ class Metasync_Whitelabel_Preservation
      *
      * @return array{whitelabel_settings: array, general_settings: array}
      */
+    /**
+     * Whether the one-way export API is available in this request.
+     *
+     * False only in the narrow stale-in-memory-class window during a
+     * mid-request plugin file swap; callers must fail closed (never fall
+     * back to exporting a recoverable form).
+     *
+     * @return bool
+     */
+    public static function export_api_available()
+    {
+        // Runtime guard against a stale Metasync class; PHPStan sees the
+        // methods in the current source, the guard is for the mixed-version
+        // window.
+        /** @phpstan-ignore-next-line function.alreadyNarrowedType */
+        return method_exists('Metasync', 'hash_whitelabel_password')
+            /** @phpstan-ignore-next-line function.alreadyNarrowedType */
+            && method_exists('Metasync', 'is_whitelabel_password_hash');
+    }
+
     public static function build_whitelabel_export_data()
     {
+        // Fail closed on a stale in-memory Metasync class (mid-update lazy
+        // load): never fall back to exporting a recoverable form.
+        if (!self::export_api_available()) {
+            return array('whitelabel_settings' => array(), 'general_settings' => array(), 'unavailable' => true);
+        }
+
         $whitelabel_settings = Metasync::get_whitelabel_settings();
 
-        // Export the settings password as plaintext (not the encrypted blob):
-        // the encryption key derives from this site's salts, so the blob would
-        // be undecryptable after import on a different site. The importer
-        // re-encrypts it at rest with the destination site's salts.
-        if (!empty($whitelabel_settings['settings_password'])) {
-            $whitelabel_settings['settings_password'] = Metasync::get_whitelabel_password();
+        // Export the settings password as its one-way hash representation.
+        // The plugin source is public, so anything reversible in the shipped
+        // JSON can be recovered by anyone holding the package. The hash is
+        // site-independent (no salts involved), so the destination site can
+        // verify unlock attempts against it directly after import. The
+        // string-aware check keeps the literal password "0" exportable like
+        // any other password.
+        if (isset($whitelabel_settings['settings_password'])
+            && is_string($whitelabel_settings['settings_password'])
+            && $whitelabel_settings['settings_password'] !== '') {
+            $stored = $whitelabel_settings['settings_password'];
+            if (Metasync::is_whitelabel_password_hash($stored)) {
+                $whitelabel_settings['settings_password'] = $stored;
+            } elseif (Metasync::is_encrypted_secret($stored)) {
+                // Legacy reversibly-encrypted storage: recover the plaintext
+                // once, on this site, solely to re-represent it as a hash.
+                // When the decrypted value is itself a hash representation
+                // (a pre-update writer wrapped a hash-bearing package value),
+                // ship that inner hash as-is. When it cannot be decrypted
+                // (salts changed / corrupt) the password is unusable here
+                // anyway and no usable secret can be shipped, so the export
+                // carries none and the destination site simply has no lock
+                // until a new password is set.
+                $plaintext = Metasync::decrypt_secret($stored);
+                if ($plaintext === false || $plaintext === '') {
+                    $whitelabel_settings['settings_password'] = '';
+                } elseif (Metasync::is_valid_whitelabel_password_representation($plaintext)) {
+                    $whitelabel_settings['settings_password'] = $plaintext;
+                } else {
+                    $whitelabel_settings['settings_password'] = Metasync::hash_whitelabel_password($plaintext);
+                }
+            } else {
+                // Legacy plaintext at rest — hash it for the export.
+                $whitelabel_settings['settings_password'] = Metasync::hash_whitelabel_password($stored);
+            }
         }
 
         $general_settings = Metasync::get_option('general');

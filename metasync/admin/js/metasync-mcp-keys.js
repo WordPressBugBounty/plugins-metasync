@@ -20,6 +20,43 @@ jQuery(function ($) {
 		}, 50);
 	}
 
+	// Anonymous usage steps (enum values only, never the key or its text).
+	// The server ignores them unless the site has opted in to analytics.
+	var copied = { key: false, snippet: false };
+	var trackSession = 's' + Math.random().toString(36).slice(2, 12);
+	var copyTargets = {
+		'#metasync-mcp-endpoint': 'endpoint',
+		'#metasync-mcp-token': 'key',
+		'#metasync-mcp-claude-code': 'snippet_claude_code',
+		'#metasync-mcp-cursor': 'snippet_cursor',
+		'#metasync-mcp-other-url': 'other_url',
+		'#metasync-mcp-other-header-name': 'other_header_name',
+		'#metasync-mcp-other-header-value': 'other_header_value'
+	};
+	var tabClients = {
+		'metasync-mcp-tab-claude': 'claude_code',
+		'metasync-mcp-tab-cursor': 'cursor',
+		'metasync-mcp-tab-other': 'other'
+	};
+
+	function track(step, value, done) {
+		var data = { action: 'metasync_track_mcp_ui', nonce: cfg.nonce, step: step, value: value, session: trackSession };
+		try {
+			if (navigator.sendBeacon && window.FormData) {
+				var body = new window.FormData();
+				$.each(data, function (k, v) {
+					body.append(k, v);
+				});
+				if (navigator.sendBeacon(ajaxurl, body)) {
+					return;
+				}
+			}
+			$.post(ajaxurl, data);
+		} catch (err) {
+			// Analytics must never affect the page.
+		}
+	}
+
 	function showError(message) {
 		$error.find('p').text(message);
 		$error.prop('hidden', false);
@@ -100,6 +137,15 @@ jQuery(function ($) {
 			return;
 		}
 		copyText(text, $(this));
+		var target = copyTargets[$(this).data('mcp-copy')];
+		if (target) {
+			if (target === 'key') {
+				copied.key = true;
+			} else if (target.indexOf('snippet_') === 0) {
+				copied.snippet = true;
+			}
+			track('copy', target);
+		}
 	});
 
 	// Selecting a read-only field selects its whole value for manual copying.
@@ -123,6 +169,9 @@ jQuery(function ($) {
 
 	$tabs.on('click', function () {
 		selectTab($(this), false);
+		if (tabClients[this.id]) {
+			track('client', tabClients[this.id]);
+		}
 	});
 
 	$tabs.on('keydown', function (e) {
@@ -140,6 +189,9 @@ jQuery(function ($) {
 		if (next !== null) {
 			e.preventDefault();
 			selectTab($tabs.eq(next), true);
+			if (tabClients[$tabs[next].id]) {
+				track('client', tabClients[$tabs[next].id]);
+			}
 		}
 	});
 
@@ -228,7 +280,8 @@ jQuery(function ($) {
 	});
 
 	$('#metasync-mcp-reveal-done').on('click', function () {
-		// Wipe every element that held the plaintext token before reloading.
+		// Wipe every element that held the plaintext token, then reload once
+		// the step has left the page (the reload would cancel a pending XHR).
 		$reveal.find('.metasync-mcp-secret').each(function () {
 			var $el = $(this);
 			if ($el.is('input, textarea')) {
@@ -238,7 +291,15 @@ jQuery(function ($) {
 			}
 			$el.removeData('raw');
 		});
-		window.location.reload();
+		var reloaded = false;
+		var reload = function () {
+			if (!reloaded) {
+				reloaded = true;
+				window.location.reload();
+			}
+		};
+		window.setTimeout(reload, 1500);
+		track('done', (copied.key ? 'key' : '') + (copied.key && copied.snippet ? '-' : '') + (copied.snippet ? 'snippet' : ''), reload);
 	});
 
 	$(document).on('click', '.metasync-mcp-revoke', function () {

@@ -133,7 +133,7 @@ class Metasync_Error_Monitor
             require_once dirname(__FILE__, 2) . '/redirections/class-metasync-redirection-validator.php';
         }
         if (!Metasync_Redirection_Validator::is_safe_destination_syntax($redirect_to)
-            || (!get_option('metasync_allow_external_redirects', 0) && wp_validate_redirect($redirect_to, '') !== $redirect_to)) {
+            || (!get_option('metasync_allow_external_redirects', 0) && !Metasync_Redirection_Validator::is_internal_destination($redirect_to))) {
             return false;
         }
 

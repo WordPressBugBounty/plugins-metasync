@@ -262,6 +262,36 @@ class MCP_Tool_Find_Missing_Meta extends MCP_Tool_Base {
             'focus_keyword' => '_metasync_focus_keyword'
         ];
 
+        $meta_keys = $missing_field === 'any'
+            ? array_values($meta_key_map)
+            : [$meta_key_map[$missing_field]];
+
+        // A post is "missing" a field when it has no non-empty meta row for
+        // that key: the row is either absent or stored empty. Expressing that
+        // as a posts_where predicate keeps the filter inside the query, so the
+        // limit applies to matching posts instead of being spent on complete
+        // posts that a post-query PHP filter would then drop. The predicate
+        // deliberately avoids meta_query: every meta_query clause gets its
+        // own LEFT JOIN, and three keys x (NOT EXISTS + empty-string compare)
+        // pushed MySQL through a temporary table and filesort of the whole
+        // join product (about 150 seconds on an 11k-post site), while this
+        // correlated NOT EXISTS walks the meta_key index and returns the same
+        // matches in milliseconds.
+        global $wpdb;
+        $missing_predicates = array_map(
+            function ($meta_key) use ($wpdb) {
+                return $wpdb->prepare(
+                    'NOT EXISTS (SELECT 1 FROM ' . $wpdb->postmeta . ' pm WHERE pm.post_id = ' . $wpdb->posts . '.ID AND pm.meta_key = %s AND pm.meta_value != \'\')',
+                    $meta_key
+                );
+            },
+            $meta_keys
+        );
+
+        $missing_where = function ($where) use ($missing_predicates) {
+            return $where . ' AND ( ' . implode(' OR ', $missing_predicates) . ' )';
+        };
+
         // Build query
         $args = [
             'post_type' => $post_type,
@@ -271,23 +301,12 @@ class MCP_Tool_Find_Missing_Meta extends MCP_Tool_Base {
             'order' => 'DESC'
         ];
 
-        if ($missing_field !== 'any') {
-            $meta_key = $meta_key_map[$missing_field];
-            $args['meta_query'] = [
-                'relation' => 'OR',
-                [
-                    'key' => $meta_key,
-                    'compare' => 'NOT EXISTS'
-                ],
-                [
-                    'key' => $meta_key,
-                    'value' => '',
-                    'compare' => '='
-                ]
-            ];
+        add_filter('posts_where', $missing_where);
+        try {
+            $query = new WP_Query($args);
+        } finally {
+            remove_filter('posts_where', $missing_where);
         }
-
-        $query = new WP_Query($args);
         $results = [];
 
         if ($query->have_posts()) {
@@ -298,13 +317,6 @@ class MCP_Tool_Find_Missing_Meta extends MCP_Tool_Base {
                 $meta_title = get_post_meta($post_id, '_metasync_metatitle', true);
                 $meta_desc = get_post_meta($post_id, '_metasync_metadesc', true);
                 $focus_kw = get_post_meta($post_id, '_metasync_focus_keyword', true);
-
-                // For 'any', check if at least one field is missing
-                if ($missing_field === 'any') {
-                    if (!empty($meta_title) && !empty($meta_desc) && !empty($focus_kw)) {
-                        continue; // Skip if all fields are present
-                    }
-                }
 
                 $results[] = [
                     'id' => $post_id,
@@ -324,7 +336,8 @@ class MCP_Tool_Find_Missing_Meta extends MCP_Tool_Base {
 
         return $this->success([
             'results' => $results,
-            'total_found' => count($results),
+            'total_found' => (int) $query->found_posts,
+            'returned' => count($results),
             'checked_field' => $missing_field,
             'post_type' => $post_type
         ]);

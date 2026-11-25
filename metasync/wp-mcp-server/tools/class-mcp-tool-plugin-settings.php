@@ -565,12 +565,15 @@ class MCP_Tool_Update_Plugin_Settings extends MCP_Tool_Base {
         }
 
         // Defense in depth only: with the whitelabel guard working, the
-        // carried-forward value is always the already-encrypted stored one,
-        // so encrypt_secret() is a no-op here. This can only do real work
-        // for a legacy plaintext-at-rest value; MCP callers cannot write
-        // this field (the guard above rejects every whitelabel path).
-        if (!empty($new_options['whitelabel']['settings_password']) && is_string($new_options['whitelabel']['settings_password'])) {
-            $new_options['whitelabel']['settings_password'] = Metasync::encrypt_secret($new_options['whitelabel']['settings_password']);
+        // carried-forward value is always the already-hashed stored one, so
+        // the normalizer is a no-op here. This can only do real work for a
+        // legacy plaintext-at-rest value; MCP callers cannot write this
+        // field (the guard above rejects every whitelabel path). A stale
+        // in-memory class mid-update skips it rather than fataling.
+        if (!empty($new_options['whitelabel']['settings_password']) && is_string($new_options['whitelabel']['settings_password'])
+            /** @phpstan-ignore-next-line function.alreadyNarrowedType -- stale-class guard */
+            && method_exists('Metasync', 'normalize_whitelabel_password_for_storage')) {
+            $new_options['whitelabel']['settings_password'] = Metasync::normalize_whitelabel_password_for_storage($new_options['whitelabel']['settings_password']);
         }
 
         // A role selection that matches no users must be rejected here too, not

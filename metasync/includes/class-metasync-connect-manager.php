@@ -1343,13 +1343,16 @@ class Metasync_Connect_Manager
 
         $whitelabel_settings = Metasync::get_whitelabel_settings();
         $user_password = $whitelabel_settings['settings_password'] ?? '';
+        // String-aware presence check: the literal password "0" is a real
+        // (legacy plaintext) password, not an empty one.
+        $has_settings_password = is_string($user_password) && $user_password !== '';
         $hide_settings_enabled = !empty($whitelabel_settings['hide_settings']);
 
         $protected_tabs = [];
-        if (!empty($user_password)) {
+        if ($has_settings_password) {
             $protected_tabs[] = 'whitelabel';
         }
-        if ($hide_settings_enabled && !empty($user_password)) {
+        if ($hide_settings_enabled && $has_settings_password) {
             $protected_tabs = ['general', 'whitelabel', 'advanced'];
         }
 
@@ -1367,7 +1370,28 @@ class Metasync_Connect_Manager
     /**
      * Handle whitelabel authentication logic (login/logout/validation)
      * Uses Metasync_Auth_Manager instead of sessions for better compatibility
+     *
+     * ORDERING CONTRACT: this must run from handle_session_management_early()
+     * (early admin init), BEFORE register_setting() attaches sanitize() to
+     * the option group. The one-way migration write inside the gate holds
+     * the raw recovery lock and runs under the authorize flag, so the
+     * settings sanitizer must not also try to take the lock mid-verify.
      */
+    /** Static flag: the last gate attempt in this request was throttled. */
+    private static $gate_was_throttled = false;
+
+    /**
+     * Whether this request's unlock attempt was skipped by the failed-attempt
+     * throttle (the settings page uses it for a distinct error message
+     * instead of the generic "Incorrect password").
+     *
+     * @return bool
+     */
+    public static function was_gate_throttled()
+    {
+        return self::$gate_was_throttled;
+    }
+
     public function handle_whitelabel_session_logic()
     {
         $auth = new Metasync_Auth_Manager('whitelabel', 1800);
@@ -1387,6 +1411,14 @@ class Metasync_Connect_Manager
             if (wp_verify_nonce($_POST['whitelabel_nonce'], 'whitelabel_password_nonce')) {
                 $submitted_password = (string) wp_unslash($_POST['whitelabel_password']);
 
+                // A failed unlock attempt costs a full PBKDF2 pass, so
+                // repeated failures are throttled like the recovery flow
+                // (a correct password is never counted).
+                if ($this->whitelabel_gate_attempt_throttled()) {
+                    self::$gate_was_throttled = true;
+                    return;
+                }
+
                 $lock_owner = '';
                 if (!Metasync_Admin_Ajax::instance()->acquire_recovery_lock($lock_owner)) {
                     return;
@@ -1402,13 +1434,70 @@ class Metasync_Connect_Manager
                     // verify and grant against one consistent password state.
                     Metasync_Admin_Ajax::instance()->refresh_recovery_state_cache();
                     if (function_exists('wp_cache_delete')) wp_cache_delete('metasync_auth_revoke_epoch_whitelabel', 'options');
-                    $auth->verify_and_grant($submitted_password, $this->get_whitelabel_valid_passwords(), false);
+
+                    // Verification runs through the one-way hash gate: the
+                    // stored password is never decrypted into a comparison
+                    // list. When the verifier method is missing (stale
+                    // in-memory class during an in-request file swap),
+                    // verify_and_grant fails closed for the static-method
+                    // verifier shape, so no unlock can happen.
+                    if (!$auth->verify_and_grant($submitted_password, array('Metasync', 'verify_whitelabel_password'), false)) {
+                        $this->record_whitelabel_gate_failure();
+                    } else {
+                        // A successful unlock always clears the failed-attempt
+                        // throttle so a correct password can never be locked
+                        // out by earlier wrong attempts.
+                        $this->clear_whitelabel_gate_throttle();
+                    }
                 } finally {
                     Metasync_Admin_Ajax::instance()->release_recovery_lock($lock_owner);
                     $lock_owner = '';
                 }
             }
         }
+    }
+
+    /**
+     * Whether failed white-label gate attempts are currently throttled for
+     * this user (per-user 20/hour, per-site 200/hour). Each failed attempt
+     * burns a full PBKDF2 pass, so unthrottled retries are a CPU
+     * amplification for any authenticated user holding the gate nonce.
+     *
+     * @return bool
+     */
+    private function whitelabel_gate_attempt_throttled()
+    {
+        $user_key = 'metasync_wl_gate_user_' . get_current_user_id();
+        $site_key = 'metasync_wl_gate_site';
+        return (int) get_transient($user_key) >= 20 || (int) get_transient($site_key) >= 200;
+    }
+
+    /**
+     * Record a failed white-label gate attempt in the per-user and per-site
+     * throttle counters (one hour windows, mirroring the recovery flow).
+     *
+     * @return void
+     */
+    private function record_whitelabel_gate_failure()
+    {
+        $user_key = 'metasync_wl_gate_user_' . get_current_user_id();
+        $site_key = 'metasync_wl_gate_site';
+        $user_attempts = (int) get_transient($user_key);
+        $site_attempts = (int) get_transient($site_key);
+        set_transient($user_key, $user_attempts + 1, HOUR_IN_SECONDS);
+        set_transient($site_key, $site_attempts + 1, HOUR_IN_SECONDS);
+    }
+
+    /**
+     * Clear the failed-attempt throttle counters (successful unlock or a
+     * completed recovery reset must never stay throttled).
+     *
+     * @return void
+     */
+    private function clear_whitelabel_gate_throttle()
+    {
+        delete_transient('metasync_wl_gate_user_' . get_current_user_id());
+        delete_transient('metasync_wl_gate_site');
     }
 
     /**
@@ -1431,6 +1520,20 @@ class Metasync_Connect_Manager
 
             if (isset($_POST[Metasync_Admin::option_key]['whitelabel']['settings_password'])) {
                 $submitted_password = (string) wp_unslash($_POST[Metasync_Admin::option_key]['whitelabel']['settings_password']);
+                // The form field is never prefilled with the current
+                // password (only its one-way hash exists at rest), so an
+                // empty submit means "unchanged" and must not wipe the
+                // stored password.
+                if ($submitted_password === '') {
+                    return;
+                }
+                // A typed value that only looks like a stored-format prefix
+                // must never be persisted verbatim (its preimage is unknown
+                // and would permanently brick the gate); mirror the
+                // sanitizer's rejection instead.
+                if (strpos($submitted_password, 'hash_v1:') === 0 || strpos($submitted_password, 'enc_v1:') === 0) {
+                    return;
+                }
                 $lock_owner = '';
                 if (!Metasync_Admin_Ajax::instance()->acquire_recovery_lock($lock_owner)) {
                     return;
@@ -1448,27 +1551,34 @@ class Metasync_Connect_Manager
                         $current_options['whitelabel'] = [];
                     }
 
-                    $current_options['whitelabel']['settings_password'] = Metasync::encrypt_secret($submitted_password);
+                    // Normalize through the one-way path when the new API is
+                    // present; a stale in-memory class mid-update defers the
+                    // write entirely (no plaintext fallback).
+                    /** @phpstan-ignore-next-line function.alreadyNarrowedType -- stale-class guard */
+                    if (!method_exists('Metasync', 'normalize_whitelabel_password_for_storage')) {
+                        return;
+                    }
+                    $current_options['whitelabel']['settings_password'] = Metasync::normalize_whitelabel_password_for_storage($submitted_password);
                     $current_options['whitelabel']['updated_at'] = time();
 
-                    update_option(Metasync_Admin::option_key, $current_options);
+                    // This is the trusted in-request password write; authorize
+                    // it so the re-entrant sanitize() run inside update_option
+                    // lets the freshly salted hash through.
+                    if (class_exists('Metasync_Settings_Registration')) {
+                        Metasync_Settings_Registration::authorize_recovery_password_write(true);
+                    }
+                    try {
+                        update_option(Metasync_Admin::option_key, $current_options);
+                    } finally {
+                        if (class_exists('Metasync_Settings_Registration')) {
+                            Metasync_Settings_Registration::authorize_recovery_password_write(false);
+                        }
+                    }
                 } finally {
                     Metasync_Admin_Ajax::instance()->release_recovery_lock($lock_owner);
                     $lock_owner = '';
                 }
             }
         }
-    }
-
-    /**
-     * Return the site-specific passwords accepted by the whitelabel gate.
-     *
-     * @return array<int, string>
-     */
-    private function get_whitelabel_valid_passwords()
-    {
-        $user_password = Metasync::get_whitelabel_password();
-
-        return $user_password === '' ? array() : array($user_password);
     }
 }

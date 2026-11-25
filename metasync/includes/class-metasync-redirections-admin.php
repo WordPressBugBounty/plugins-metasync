@@ -193,7 +193,10 @@ class Metasync_Redirections_Admin
                 // '//' is a protocol-relative host. Neither is a valid internal
                 // destination regardless of the external-redirects setting.
                 $validation_errors[] = 'Destination URL contains invalid characters.';
-            } elseif (!get_option('metasync_allow_external_redirects', 0) && wp_validate_redirect($trimmed_dest, '') !== $trimmed_dest) {
+            } elseif (!get_option('metasync_allow_external_redirects', 0) && !Metasync_Redirection_Validator::is_internal_destination($trimmed_dest)) {
+                // Placeholder-aware comparison: wp_sanitize_redirect() strips
+                // '$', so a raw wp_validate_redirect() equality check rejects
+                // same-site regex destinations like '/new/$1'.
                 $validation_errors[] = 'Destination URL must point to this site. External redirect destinations are not allowed. Enable "Allow External Redirects" in the Redirections settings to permit off-site redirects.';
             }
         }
@@ -284,8 +287,15 @@ class Metasync_Redirections_Admin
             require_once dirname(__FILE__, 2) . '/redirections/class-metasync-redirection.php';
             require_once dirname(__FILE__, 2) . '/redirections/class-metasync-redirection-validator.php';
             $redirection_helper = new Metasync_Redirection($this->db_redirection);
-            foreach (array_keys($sources_from) as $source_url) {
-                $loop_error = $redirection_helper->validate_no_loop($source_url, $destination_url);
+            foreach ($sources_from as $source_url => $search_type) {
+                // Resolve the pattern type for this source the same way the
+                // runtime matcher does: per-source type when valid, else the
+                // row-level pattern type. The loop check must evaluate the
+                // pattern being saved, not just an exact string compare.
+                $per_source_type = in_array($search_type, ['exact', 'contain', 'start', 'end', 'wildcard', 'regex'], true)
+                    ? $search_type
+                    : $pattern_type;
+                $loop_error = $redirection_helper->validate_no_loop($source_url, $destination_url, $per_source_type, $regex_pattern);
                 if ($loop_error !== null) {
                     set_transient('metasync_redirection_error_' . $uid, $loop_error, 45);
                     $this->safe_redirect(admin_url('admin.php?page=' . Metasync_Admin::$page_slug . '-redirections'));
@@ -332,11 +342,26 @@ class Metasync_Redirections_Admin
                     throw new Exception('Failed to update redirection');
                 }
                 $message = 'Redirection updated successfully.';
+                Metasync_PostHog::feature('redirect_rule_saved', array(
+                    'op' => 'update',
+                    'http_code' => in_array((int) $redirect_type, array(301, 302, 307, 410, 451), true) ? (int) $redirect_type : 0,
+                    'pattern_type' => in_array((string) $pattern_type, array('exact', 'contain', 'start', 'end', 'wildcard', 'regex'), true) ? (string) $pattern_type : 'other',
+                    'status' => $status === 'active' ? 'active' : 'inactive',
+                    'sources_count' => min(25, count((array) $sources_from)),
+                ));
             } else {
                 $result = $this->db_redirection->add($data);
                 if ($result === false) {
                     throw new Exception('Failed to add redirection');
                 }
+                // Enums and a count only: sources and destination never leave the site.
+                Metasync_PostHog::feature('redirect_rule_saved', array(
+                    'op' => 'add',
+                    'http_code' => in_array((int) $redirect_type, array(301, 302, 307, 410, 451), true) ? (int) $redirect_type : 0,
+                    'pattern_type' => in_array((string) $pattern_type, array('exact', 'contain', 'start', 'end', 'wildcard', 'regex'), true) ? (string) $pattern_type : 'other',
+                    'status' => $status === 'active' ? 'active' : 'inactive',
+                    'sources_count' => min(25, count((array) $sources_from)),
+                ));
                 $message = 'Redirection added successfully.';
             }
             

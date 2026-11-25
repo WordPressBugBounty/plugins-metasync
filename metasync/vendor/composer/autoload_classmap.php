@@ -239,6 +239,7 @@ return array(
     'Metasync_Minification_Cache' => $baseDir . '/code-minification/class-minification-cache.php',
     'Metasync_Minification_Settings' => $baseDir . '/code-minification/class-minification-settings.php',
     'Metasync_OpenGraph' => $baseDir . '/includes/class-metasync-opengraph.php',
+    'Metasync_Otto_Analytics' => $baseDir . '/otto/class-metasync-otto-analytics.php',
     'Metasync_Otto_Backstop_Sync' => $baseDir . '/otto/class-metasync-otto-backstop-sync.php',
     'Metasync_Otto_Bot_Detector' => $baseDir . '/otto/class-metasync-otto-bot-detector.php',
     'Metasync_Otto_Bot_Statistics_Database' => $baseDir . '/otto/class-metasync-otto-bot-statistics-database.php',

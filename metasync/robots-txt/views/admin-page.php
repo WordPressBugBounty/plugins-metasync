@@ -114,6 +114,19 @@ $robots_url = trailingslashit($site_url) . 'robots.txt';
                         <div class="metasync-help-item">
                             <strong>Sitemap:</strong>
                             <p><?php esc_html_e('Points crawlers to your XML sitemap.', 'metasync'); ?></p>
+                            <?php
+                            // The code example below is left exactly as it is on
+                            // every site: it documents the directive's syntax,
+                            // which headless mode does not change. What headless
+                            // mode does change is where the line belongs — this
+                            // robots.txt is the WordPress backend's, and search
+                            // engines read the frontend's instead — so say so
+                            // rather than silently show a URL nobody should
+                            // advertise.
+                            if (class_exists('Metasync_Headless_Config') && Metasync_Headless_Config::is_active()):
+                            ?>
+                                <p><?php esc_html_e('Headless mode is active, so search engines read your frontend\'s robots.txt rather than this one. Add the Sitemap line there instead; the URL below is served by the WordPress backend only.', 'metasync'); ?></p>
+                            <?php endif; ?>
                             <code>Sitemap: <?php echo esc_html($site_url); ?>/sitemap.xml</code>
                         </div>
                     </div>

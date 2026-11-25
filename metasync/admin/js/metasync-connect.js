@@ -51,6 +51,12 @@ jQuery(document).ready(function($) {
 
     // Function to check if password is set
     function hasPassword() {
+        // The stored password is never prefilled (only its one-way hash
+        // exists at rest), so treat a stored password reported by the server
+        // as "set" as well as a newly typed value.
+        if (metasyncConnectData.hasSettingsPassword) {
+            return true;
+        }
         var passwordField = $('input[name="' + metasyncConnectData.optionKey + '[whitelabel][settings_password]"]');
         var passwordValue = passwordField.val();
         return passwordValue && passwordValue.length > 0;
@@ -125,30 +131,11 @@ jQuery(document).ready(function($) {
         }, 0);
     });
 
-    // Prevent clearing password when Hide Settings is enabled
-    passwordField.on('keydown', function(e) {
-        var currentValue = $(this).val();
-
-        // If Hide Settings is checked and user tries to clear password (backspace/delete on empty or last char)
-        if (hideSettingsCheckbox.is(':checked') &&
-            (currentValue.length <= 1 || !currentValue) &&
-            (e.keyCode === 8 || e.keyCode === 46)) { // Backspace or Delete
-
-            e.preventDefault();
-            e.stopImmediatePropagation();
-
-            // Show warning modal only once
-            if (!isShowingModal) {
-                showModal(
-                    '\uD83D\uDEAB',
-                    'Cannot Remove Password',
-                    'You cannot remove the <strong>White Label Settings Password</strong> while "Hide Settings" is enabled.<br><br>Please uncheck <strong>"Hide Settings"</strong> first if you want to remove the password.'
-                );
-            }
-
-            return false;
-        }
-    });
+    // NOTE: the old keydown guard that blocked clearing the password while
+    // Hide Settings is enabled was removed: the field is never prefilled
+    // (only a one-way hash exists at rest), so an empty submit already means
+    // "keep the current password" and the server enforces the
+    // Hide-Settings-requires-a-password rule on every save.
 
     // Listen for successful AJAX save to update password status
     $(document).on('metasync_settings_saved', function() {

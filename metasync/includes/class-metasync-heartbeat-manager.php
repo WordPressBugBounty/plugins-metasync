@@ -1085,9 +1085,30 @@ class Metasync_Heartbeat_Manager
      */
     private function track_connection_change($was_connected, $is_connected)
     {
+        // Recovery edge: only after a connection_lost this site reported, so a
+        // first-time connect is not mistaken for a recovery. Marker is a
+        // short-lived transient holding a timestamp, nothing identifying.
+        if ($is_connected && empty($was_connected)) {
+            $lost_at = (int) get_transient('metasync_ph_connection_lost_at');
+            if ($lost_at > 0) {
+                delete_transient('metasync_ph_connection_lost_at');
+                $hours = (int) floor(max(0, time() - $lost_at) / HOUR_IN_SECONDS);
+                Metasync_PostHog::feature_once(
+                    'connection_restored',
+                    array(
+                        'downtime_hours' => $hours,
+                        'downtime_bucket' => $hours < 1 ? 'under_1h' : ($hours < 24 ? 'under_1d' : ($hours < 168 ? 'under_1w' : 'over_1w')),
+                    ),
+                    'heartbeat',
+                    HOUR_IN_SECONDS
+                );
+            }
+            return;
+        }
         if (empty($was_connected) || $is_connected) {
             return;
         }
+        set_transient('metasync_ph_connection_lost_at', time(), 30 * DAY_IN_SECONDS);
 		Metasync_PostHog::feature_once(
 			'connection_lost',
 			array(

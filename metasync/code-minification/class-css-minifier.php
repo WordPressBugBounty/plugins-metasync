@@ -172,12 +172,85 @@ class Metasync_CSS_Minifier {
         // 4. Remove trailing semicolons before }
         $css = str_replace(';}', '}', $css);
 
-        // 5. Remove units after zero (0px -> 0), but not 0% (used in keyframes/gradients)
-        $css = preg_replace('/(?<=[\s:,])0(?:px|em|rem|ex|ch|vw|vh|vmin|vmax|cm|mm|in|pt|pc)\b/', '0', $css);
+        // 5. Remove units after zero (0px -> 0), but not 0% (used in keyframes/gradients).
+        // Units are kept on custom properties (--*) and inside functions, because a
+        // unitless 0 substituted into calc()/min()/max()/clamp() makes the whole
+        // expression invalid. This caused Elementor background overlays to disappear:
+        // `--border-top-width:0px` is used by `top:calc(0px - var(--border-top-width))`.
+        $css = preg_replace_callback(
+            '/(?<=[{;])(-?[A-Za-z_-][\w-]*):([^;{}]*)/',
+            static function (array $m): string {
+                if (strpos($m[1], '--') === 0) {
+                    return $m[0];
+                }
+                return $m[1] . ':' . self::strip_zero_units_outside_functions($m[2]);
+            },
+            $css
+        );
 
         // One nonrecursive pass prevents restored source text from becoming another token.
         // Keep the NUL delimiters intact when a protected span is at either edge.
         return strtr(trim($css, " \t\n\r\x0B"), $protected);
+    }
+
+    /**
+     * Strip units from zero lengths in a declaration value, but only at
+     * parenthesis depth 0 so values inside calc()/min()/max()/clamp()/var()
+     * or any other function keep their units.
+     *
+     * @param string $value Declaration value (strings already masked).
+     * @return string Processed value.
+     */
+    private static function strip_zero_units_outside_functions(string $value): string {
+        $length = strlen($value);
+        $result = '';
+        $run = '';
+        $depth = 0;
+        $first_run = true;
+
+        for ($i = 0; $i < $length; $i++) {
+            $byte = $value[$i];
+            if ($byte === '(') {
+                if ($depth === 0) {
+                    $result .= self::strip_zero_units_in_run($run, $first_run);
+                    $run = '';
+                    $first_run = false;
+                }
+                $depth++;
+                $result .= $byte;
+            } elseif ($byte === ')' && $depth > 0) {
+                $depth--;
+                $result .= $byte;
+            } elseif ($depth === 0) {
+                $run .= $byte;
+            } else {
+                $result .= $byte;
+            }
+        }
+        $result .= self::strip_zero_units_in_run($run, $first_run);
+
+        return $result;
+    }
+
+    /**
+     * Strip units from zero lengths in a depth-0 run of a declaration value.
+     *
+     * @param string $run      Run of value text outside any function.
+     * @param bool   $at_start Whether the run starts the declaration value.
+     * @return string Processed run.
+     */
+    private static function strip_zero_units_in_run(string $run, bool $at_start): string {
+        if ($run === '') {
+            return '';
+        }
+        // A zero at the very start of the value follows the declaration colon.
+        $lookbehind = $at_start ? '(?<=[\s:,]|^)' : '(?<=[\s:,])';
+        $processed = preg_replace(
+            '/' . $lookbehind . '0(?:px|em|rem|ex|ch|vw|vh|vmin|vmax|cm|mm|in|pt|pc)\b/',
+            '0',
+            $run
+        );
+        return $processed ?? $run;
     }
 
     /**

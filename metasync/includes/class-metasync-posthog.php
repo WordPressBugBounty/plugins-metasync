@@ -47,6 +47,9 @@ class Metasync_PostHog {
     // FPM/Litespeed hosts, losing exactly the churn signal we want.
     private const LIFECYCLE_EVENTS = array('plugin_activated', 'plugin_deactivated', 'plugin_uninstalled');
     private static $instance = null;
+    private $deleting_settings = array();
+    private const FEATURE_DAY_OPTION = 'metasync_ph_feature_snapshot_day';
+    private const FEATURE_SCHEMA_VERSION = 2;
 
     public static function get_instance() {
         if (self::$instance === null) {
@@ -63,10 +66,19 @@ class Metasync_PostHog {
         add_action(self::ROLLUP_FLUSH_HOOK, array($this, 'flush_rollups'));
         add_action('metasync_mcp_tool_executed', array($this, 'track_mcp_tool'), 10, 4);
         add_action('metasync_content_genius_sync', array($this, 'track_content_genius_sync'), 10, 3);
+        add_action('metasync_api_backoff_triggered', array($this, 'track_api_backoff'), 10, 1);
+        add_action('metasync_error_logged', array($this, 'track_plugin_error'), 10, 2);
+        add_action('metasync_auto_redirect_created', array($this, 'track_auto_redirect'), 10, 0);
         add_filter('rest_request_after_callbacks', array($this, 'track_rest_request'), 10, 3);
         add_action('update_option_metasync_options', array($this, 'track_settings_save'), 10, 3);
         add_action('update_option_metasync_code_minification', array($this, 'track_minification_save'), 10, 3);
         add_action('init', array($this, 'run_version_check'), 2);
+        // Run after the legacy consent migration, in every active-site context.
+        add_action('init', array($this, 'maybe_snapshot_features'), 3);
+        add_action('added_option', array($this, 'settings_option_added'), 10, 2);
+        add_action('updated_option', array($this, 'settings_option_updated'), 10, 3);
+        add_action('delete_option', array($this, 'settings_option_deleting'), 10, 1);
+        add_action('deleted_option', array($this, 'settings_option_deleted'), 10, 1);
     }
 
     /**
@@ -113,6 +125,500 @@ class Metasync_PostHog {
     }
 
     /**
+     * Static privacy boundary. Each module declares an exact option + section,
+     * toggle path => [stored default, runtime coercion, invert], and non-toggle
+     * paths whose VALUES must never leave the site. No option/key discovery.
+     * IDs are module_path (dots become underscores); changing this is a schema
+     * change. Even credential fields are deliberately absent, not redacted.
+     */
+    private $pending_errors = array();
+    private $registry_cache = null;
+
+    /** The registry is static, and updated_option fires for every option on the site: build it once. */
+    private function settings_registry() {
+        if ($this->registry_cache === null) {
+            $this->registry_cache = $this->build_settings_registry();
+        }
+        return $this->registry_cache;
+    }
+
+    private function build_settings_registry() {
+        return array(
+            'general' => array('metasync_options', 'general', array(
+                'otto_pixel_uuid' => array('', 'truthy', false),
+                'otto_disable_on_loggedin' => array(false, 'boolean', true),
+                'otto_disable_preview_button' => array(false, 'boolean', true),
+                'otto_disable_for_bots' => array(false, 'truthy', true),
+                'hide_dashboard_framework' => array(false, 'boolean', true),
+                'show_admin_bar_status' => array(true, 'truthy', false),
+                'disable_common_robots_metabox' => array(false, 'truthy', true),
+                'disable_advance_robots_metabox' => array(false, 'truthy', true),
+                'disable_redirection_metabox' => array(false, 'truthy', true),
+                'disable_canonical_metabox' => array(false, 'truthy', true),
+                'disable_social_opengraph_metabox' => array(false, 'truthy', true),
+                'disable_schema_markup_metabox' => array(false, 'truthy', true),
+                'disable_language_alternates_metabox' => array(false, 'truthy', true),
+                'disable_seo_metabox' => array(false, 'truthy', true),
+                'open_external_links' => array(false, 'truthy', false),
+                'sync_seo_values_to_other_plugins' => array(false, 'true_one', false),
+                'seo_priority' => array('custom', 'otto', false),
+            ), 'otto_wp_rocket_compat otto_sg_optimizer_compat bookingpress_session_compat otto_bot_whitelist otto_bot_blacklist periodic_clear_otto_cache periodic_clear_ottopage_cache periodic_clear_ottopost_cache default_page_builder plugin_access_roles content_genius_sync_roles enabled_plugin_css enabled_elementor_plugin_css enabled_elementor_plugin_css_color white_label_plugin_name white_label_plugin_description white_label_plugin_author white_label_plugin_author_uri white_label_plugin_uri white_label_plugin_menu_slug white_label_plugin_menu_icon whitelabel_otto_name'),
+            'seo_controls' => array('metasync_options', 'seo_controls', array(
+                'index_date_archives' => array(false, 'true_string', false),
+                'index_tag_archives' => array(false, 'true_string', false),
+                'index_author_archives' => array(false, 'true_string', false),
+                'index_category_archives' => array(false, 'true_string', false),
+                'index_format_archives' => array(false, 'true_string', false),
+                'override_robots_tags' => array(false, 'true_string', false),
+                'add_nofollow_to_external_links' => array(false, 'true_string', false),
+                'enable_googleinstantindex' => array(false, 'true_string', false),
+                'enable_binginstantindex' => array(false, 'true_string', false),
+                'noindex_empty_archives' => array(false, 'true_string', false),
+            ), ''),
+            'breadcrumbs' => array('metasync_options', 'breadcrumbs', array(
+                'enabled' => array(true, 'truthy', false),
+                'show_current_page' => array(true, 'truthy', false),
+                'disable_schema' => array(false, 'truthy', true),
+            ), 'separator home_label home_url prefix_text archive_label_format'),
+            'schema' => array('metasync_options', 'schema', array(
+                'website_searchbox' => array(false, 'truthy', false),
+                'override_woocommerce_schema' => array(false, 'truthy', false),
+            ), 'org_name org_url org_logo org_contact_telephone org_contact_type org_same_as website_name website_url'),
+            'localseo' => array('metasync_options', 'localseo', array(), 'local_seo_person_organization local_seo_name local_seo_logo local_seo_url local_seo_email local_seo_phone address.street address.locality address.region address.postalcode address.country local_seo_business_type local_seo_hours_format days times phonetype phonenumber local_seo_price_range local_seo_about_page local_seo_contact_page local_seo_geo_coordinates'),
+            'codesnippets' => array('metasync_options', 'codesnippets', array(), 'header_snippet footer_snippet'),
+            'common_robots_meta' => array('metasync_options', 'common_robots_meta', array(
+                'noindex' => array(false, 'truthy', false),
+                'nofollow' => array(false, 'truthy', false),
+                'noarchive' => array(false, 'truthy', false),
+                'noimageindex' => array(false, 'truthy', false),
+                'nosnippet' => array(false, 'truthy', false),
+            ), ''),
+            'advance_robots_meta' => array('metasync_options', 'advance_robots_meta', array(
+                'max-snippet.enable' => array(false, 'truthy', false),
+                'max-video-preview.enable' => array(false, 'truthy', false),
+                'max-image-preview.enable' => array(false, 'truthy', false),
+            ), 'max-snippet.length max-video-preview.length max-image-preview.length'),
+            'common_meta_settings' => array('metasync_options', 'common_meta_settings', array(
+                'open_graph_meta_tags' => array(null, 'present', false),
+                'facebook_meta_tags' => array(null, 'present', false),
+                'twitter_meta_tags' => array(null, 'present', false),
+                'og_image_dimensions' => array('true', 'not_false_string', false),
+                'article_timestamps' => array('true', 'not_false_string', false),
+                'article_author' => array('true', 'not_false_string', false),
+                'article_section' => array('true', 'not_false_string', false),
+                'article_tags' => array('true', 'not_false_string', false),
+                'twitter_image_alt' => array('true', 'not_false_string', false),
+            ), ''),
+            'searchengines' => array('metasync_options', 'searchengines', array(), 'bing_site_verification baidu_site_verification alexa_site_verification yandex_site_verification google_site_verification pinterest_site_verification norton_save_site_verification'),
+            'social_meta' => array('metasync_options', 'social_meta', array(), 'facebook_page_url facebook_authorship facebook_admin facebook_app twitter_username'),
+            'headless' => array('metasync_options', 'headless', array(
+                'enabled' => array(false, 'boolean', false),
+            ), 'frontend_domain slash_policy path_prefixes refresh_interval_minutes'),
+            'whitelabel' => array('metasync_options', 'whitelabel', array(
+                'hide_settings' => array(false, 'truthy', false),
+                'access_control.hide_dashboard.enabled' => array(false, 'truthy', false),
+                'access_control.hide_settings.enabled' => array(false, 'truthy', false),
+                'access_control.hide_indexation_control.enabled' => array(false, 'truthy', false),
+                'access_control.hide_redirections.enabled' => array(false, 'truthy', false),
+                'access_control.hide_robots.enabled' => array(false, 'truthy', false),
+                'access_control.hide_xml_sitemap.enabled' => array(false, 'truthy', false),
+                'access_control.hide_import_seo.enabled' => array(false, 'truthy', false),
+                'access_control.hide_custom_pages.enabled' => array(false, 'truthy', false),
+                'access_control.hide_sync_log.enabled' => array(false, 'truthy', false),
+                'access_control.hide_compatibility.enabled' => array(false, 'truthy', false),
+                'access_control.hide_report_issue.enabled' => array(false, 'truthy', false),
+                'access_control.hide_advanced.enabled' => array(false, 'truthy', false),
+                'access_control.hide_mcp.enabled' => array(false, 'truthy', false),
+            ), 'logo logo_light logo_dark domain color_palette quick_links access_control.hide_dashboard.type access_control.hide_dashboard.allowed_roles access_control.hide_dashboard.allowed_users access_control.hide_settings.type access_control.hide_settings.allowed_roles access_control.hide_settings.allowed_users access_control.hide_indexation_control.type access_control.hide_indexation_control.allowed_roles access_control.hide_indexation_control.allowed_users access_control.hide_redirections.type access_control.hide_redirections.allowed_roles access_control.hide_redirections.allowed_users access_control.hide_robots.type access_control.hide_robots.allowed_roles access_control.hide_robots.allowed_users access_control.hide_xml_sitemap.type access_control.hide_xml_sitemap.allowed_roles access_control.hide_xml_sitemap.allowed_users access_control.hide_import_seo.type access_control.hide_import_seo.allowed_roles access_control.hide_import_seo.allowed_users access_control.hide_custom_pages.type access_control.hide_custom_pages.allowed_roles access_control.hide_custom_pages.allowed_users access_control.hide_sync_log.type access_control.hide_sync_log.allowed_roles access_control.hide_sync_log.allowed_users access_control.hide_compatibility.type access_control.hide_compatibility.allowed_roles access_control.hide_compatibility.allowed_users access_control.hide_report_issue.type access_control.hide_report_issue.allowed_roles access_control.hide_report_issue.allowed_users access_control.hide_advanced.type access_control.hide_advanced.allowed_roles access_control.hide_advanced.allowed_users access_control.hide_mcp.type access_control.hide_mcp.allowed_roles access_control.hide_mcp.allowed_users'),
+            'minification' => array('metasync_code_minification', '', array(
+                'enable_css_minify' => array(false, 'truthy', false),
+                'enable_js_minify' => array(false, 'truthy', false),
+                'enable_js_defer' => array(false, 'truthy', false),
+                'enable_js_delay' => array(false, 'truthy', false),
+            ), 'css_exclude_handles js_exclude_handles js_defer_exclude_handles js_delay_handles js_delay_patterns cache_ttl_days'),
+            'media' => array('metasync_media_optimization', '', array(
+                'enable_conversion' => array(false, 'truthy', false),
+                'convert_existing_sizes' => array(true, 'truthy', false),
+                'enable_lazy_loading' => array(false, 'truthy', false),
+                'lazy_load_iframes' => array(true, 'truthy', false),
+                'enable_dimension_injection' => array(false, 'truthy', false),
+            ), 'conversion_format conversion_quality conversion_strategy max_image_dimensions lcp_skip_count exclude_classes exclude_urls'),
+            'sitemap' => array('metasync_sitemap_settings', '', array(), 'post_types categories tags taxonomies excluded_urls'),
+            'sitemap_enabled' => array('metasync_sitemap_enabled', '', array(
+                '' => array(null, 'sitemap', false),
+            ), ''),
+            'sitemap_auto_update' => array('metasync_sitemap_auto_update', '', array(
+                '' => array(false, 'truthy', false),
+            ), ''),
+            'news_sitemap' => array('metasync_news_sitemap_settings', '', array(
+                'enabled' => array(false, 'truthy', false),
+            ), 'post_types categories tags taxonomies excluded_urls publication_name publication_language'),
+            'video_sitemap' => array('metasync_video_sitemap_settings', '', array(
+                'enabled' => array(false, 'truthy', false),
+                'auto_detect' => array(true, 'truthy', false),
+            ), 'post_types taxonomies excluded_urls video_url_meta_keys video_thumbnail_meta_keys'),
+            'robots_virtual_mode' => array('metasync_robots_txt_virtual_mode', '', array(
+                '' => array(false, 'truthy', false),
+            ), ''),
+            'robots_text' => array('metasync_robots_txt_virtual', '', array(), '@'),
+            'google_indexing' => array('metasync_options_instant_indexing', '', array(), 'post_types'),
+            'bing_indexing' => array('metasync_options_bing_instant_indexing', '', array(
+                'disable_other_plugins' => array(false, 'truthy', false),
+            ), 'post_types endpoint'),
+            'llms' => array('metasync_llms_txt_settings', '', array(
+                'enabled' => array(false, 'truthy', false),
+                'llms_full_enabled' => array(false, 'truthy', false),
+            ), 'post_types max_posts max_posts_full excluded_ids custom_description'),
+            'hosting_cache' => array('metasync_hosting_cache_options', '', array(
+                'wpengine_enabled' => array(true, 'truthy', false),
+                'kinsta_enabled' => array(true, 'truthy', false),
+            ), ''),
+            'edge_cache' => array('metasync_edge_cache_options', '', array(
+                'cache_tags_enabled' => array(true, 'truthy', false),
+                'cloudflare_enabled' => array(false, 'truthy', false),
+                'sucuri_enabled' => array(false, 'truthy', false),
+                'fastly_enabled' => array(false, 'truthy', false),
+                'akamai_enabled' => array(false, 'truthy', false),
+                'sevalla_enabled' => array(false, 'truthy', false),
+                'cloudways_enabled' => array(false, 'truthy', false),
+                'flywheel_enabled' => array(false, 'truthy', false),
+            ), ''),
+            'targeted_object_cache' => array('metasync_targeted_object_cache', '', array(
+                '' => array('1', 'one_string', false),
+            ), ''),
+            'execution' => array('metasync_execution_settings', '', array(), 'max_execution_time max_memory_limit log_batch_size action_scheduler_batches otto_rate_limit otto_cache_ttl queue_cleanup_days'),
+            'db_cleanup' => array('metasync_db_cleanup_settings', '', array(
+                'enabled' => array(false, 'truthy', false),
+                'clean_post_revisions' => array(true, 'truthy', false),
+                'clean_trashed_posts' => array(true, 'truthy', false),
+                'clean_trashed_comments' => array(true, 'truthy', false),
+                'clean_spam_comments' => array(true, 'truthy', false),
+                'clean_expired_transients' => array(true, 'truthy', false),
+                'clean_orphaned_postmeta' => array(true, 'truthy', false),
+            ), ''),
+            'allow_external_redirects' => array('metasync_allow_external_redirects', '', array(
+                '' => array(false, 'truthy', false),
+            ), ''),
+            'delete_data_on_uninstall' => array('metasync_delete_data_on_uninstall', '', array(
+                '' => array('no', 'yes', false),
+            ), ''),
+        );
+    }
+
+    private function setting_value($value, $path, $default = null) {
+        if ($path === '' || $path === '@') {
+            return $value;
+        }
+        foreach (explode('.', $path) as $key) {
+            if (!is_array($value) || !array_key_exists($key, $value)) {
+                return $default;
+            }
+            $value = $value[$key];
+        }
+        return $value;
+    }
+
+    private function setting_id($module, $path) {
+        return $module . ($path === '' || $path === '@' ? '' : '_' . str_replace('.', '_', $path));
+    }
+
+    private function sitemap_choice($value) {
+        return $value === null || $value === '' ? null : filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+    }
+
+    private function toggle_state($value, array $spec) {
+        switch ($spec[1]) {
+            case 'boolean': $state = filter_var($value, FILTER_VALIDATE_BOOLEAN); break;
+            case 'true_one': $state = in_array($value, array(true, 'true', 1, '1'), true); break;
+            case 'not_false_string': $state = $value !== 'false'; break;
+            case 'present': $state = $value !== null; break;
+            case 'true_string': $state = $value === true || $value === 'true'; break;
+            case 'one_string': $state = $value === '1'; break;
+            case 'yes': $state = $value === 'yes'; break;
+            case 'otto': $state = $value === 'otto'; break;
+            case 'sitemap':
+                // Missing/unparseable explicit setting uses the module's legacy
+                // auto-detection (including virtual/physical index existence).
+                $explicit = $this->sitemap_choice($value);
+                $state = $explicit !== null ? $explicit : (class_exists('Metasync_Sitemap_Generator') && Metasync_Sitemap_Generator::is_feature_enabled());
+                break;
+            default: $state = !empty($value);
+        }
+        return $spec[2] ? !$state : (bool) $state;
+    }
+
+    /** Only declared paths are compared; unknown nested keys cannot leak. */
+    private function settings_changes($module, array $config, $before, $after) {
+        $before = $this->setting_value($before, $config[1], array());
+        $after = $this->setting_value($after, $config[1], array());
+        $changed = $states = array();
+        foreach ($config[2] as $path => $spec) {
+            $old_value = $this->setting_value($before, $path, $spec[0]) ?? $spec[0];
+            $new_value = $this->setting_value($after, $path, $spec[0]) ?? $spec[0];
+            $old = $this->toggle_state($old_value, $spec);
+            $new = $this->toggle_state($new_value, $spec);
+            // Auto mode depends on other current options. Compare the explicit
+            // choices, not two reads of today's effective auto-detected state.
+            $different = $spec[1] === 'sitemap'
+                ? $this->sitemap_choice($old_value) !== $this->sitemap_choice($new_value)
+                : $old !== $new;
+            if ($different) {
+                $id = $this->setting_id($module, $path);
+                $changed[$id] = 1;
+                $states[$id] = $new;
+            }
+        }
+        foreach (array_filter(explode(' ', $config[3])) as $path) {
+            if (serialize($this->setting_value($before, $path)) !== serialize($this->setting_value($after, $path))) {
+                $changed[$this->setting_id($module, $path)] = 1;
+            }
+        }
+        return array('changed_fields' => $changed, 'toggle_states' => $states);
+    }
+
+    public function settings_option_added($option, $value) {
+        $this->settings_option_updated($option, null, $value);
+    }
+
+    public function settings_option_deleting($option) {
+        if ($this->is_opted_in() && $this->is_settings_option($option)) {
+            $this->deleting_settings[$option] = get_option($option);
+        }
+    }
+
+    public function settings_option_deleted($option) {
+        if (array_key_exists($option, $this->deleting_settings)) {
+            $before = $this->deleting_settings[$option];
+            unset($this->deleting_settings[$option]);
+            $this->settings_option_updated($option, $before, null);
+        }
+    }
+
+    private function is_settings_option($option) {
+        foreach ($this->settings_registry() as $config) {
+            if ($config[0] === $option) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Successful generic WP option actions cover admin, REST, AJAX and cron. */
+    public function settings_option_updated($option, $before, $after) {
+        if (!$this->is_opted_in() || !$this->is_settings_option($option)) {
+            return;
+        }
+        $dirty = false;
+        foreach ($this->settings_registry() as $module => $config) {
+            if ($config[0] !== $option) {
+                continue;
+            }
+            $details = $this->settings_changes($module, $config, $before, $after);
+            $parts = array_chunk($details['changed_fields'], self::FLAT_MAP_LIMIT, true);
+            foreach ($parts as $index => $fields) {
+                $dirty = true;
+                $this->track('feature_settings_changed', array(
+                    'module' => $module,
+                    'schema_version' => self::FEATURE_SCHEMA_VERSION,
+                    'partition' => $index + 1,
+                    'partition_count' => count($parts),
+                    'changed_fields' => $fields,
+                    'toggle_states' => array_intersect_key($details['toggle_states'], $fields),
+                ));
+            }
+        }
+        if ($dirty) {
+            $this->snapshot_features('save');
+        }
+    }
+
+    public function maybe_snapshot_features() {
+        // Never on a public page view: it sends several HTTP requests.
+        if (!(is_admin() || (function_exists('wp_doing_cron') && wp_doing_cron())) || !$this->is_opted_in() || !$this->is_configured() || get_option(self::FEATURE_DAY_OPTION, '') === gmdate('Ymd')) {
+            return;
+        }
+        if (!$this->acquire_rollup_lock('feature_snapshot')) {
+            return;
+        }
+        try {
+            // Another request may have completed between the fast-path read
+            // and lock acquisition. Re-read the non-autoloaded site marker.
+            wp_cache_delete(self::FEATURE_DAY_OPTION, 'options');
+            if (get_option(self::FEATURE_DAY_OPTION, '') !== gmdate('Ymd') && $this->snapshot_features('daily')) {
+                update_option(self::FEATURE_DAY_OPTION, gmdate('Ymd'), false);
+                $this->snapshot_mcp_keys();
+                $this->snapshot_environment();
+            }
+        } finally {
+            $this->release_rollup_lock('feature_snapshot');
+        }
+    }
+
+    /**
+     * Upstream throttling signal. The endpoint is mapped to a fixed label,
+     * never sent raw. Only fires when a backoff actually starts.
+     *
+     * @param mixed $data Payload from the backoff manager.
+     */
+    public function track_api_backoff($data) {
+        if (!$this->is_opted_in() || !is_array($data)) {
+            return;
+        }
+        $endpoint = strtolower((string) ($data['endpoint'] ?? ''));
+        $kind = 'other';
+        foreach (array('sa.' => 'sa', 'api.' => 'api', 'ca.' => 'ca') as $needle => $label) {
+            if (strpos($endpoint, $needle) !== false) {
+                $kind = $label;
+                break;
+            }
+        }
+        $code = (int) ($data['response_code'] ?? 0);
+        $occurrence = (int) ($data['occurrence_count'] ?? 0);
+        $this->track_once('api_backoff_triggered', array(
+            'response_code' => in_array($code, array(429, 503), true) ? $code : 0,
+            'occurrence_count' => min(3, max(0, $occurrence)),
+            'backoff_seconds' => (int) ($data['backoff_duration'] ?? 0),
+            'endpoint_kind' => $kind,
+        ), $kind . '|' . $code . '|' . $occurrence, DAY_IN_SECONDS);
+    }
+
+    /**
+     * Daily count of slug-change redirects created automatically. The old and
+     * new URLs passed by the action are ignored on purpose.
+     */
+    public function track_auto_redirect() {
+        $this->track_rollup('auto_redirect_summary', array('redirects_created' => 1), 'day');
+    }
+
+    /**
+     * Daily counters of errors the plugin's own logger recorded, by category.
+     * Counts only: the message and context never leave the site.
+     *
+     * @param mixed $category   Logger category constant.
+     * @param mixed $error_code Unused.
+     */
+    public function track_plugin_error($category, $error_code = '') {
+        if (!is_string($category) || $category === '') {
+            return;
+        }
+        // Collected in memory and flushed once at shutdown: a loop that logs
+        // many errors must cost one rollup write, not one per error.
+        if (empty($this->pending_errors)) {
+            add_action('shutdown', array($this, 'flush_plugin_errors'));
+        }
+        $key = 'errors_' . strtolower($category);
+        $this->pending_errors[$key] = ($this->pending_errors[$key] ?? 0) + 1;
+        $this->pending_errors['errors_total'] = ($this->pending_errors['errors_total'] ?? 0) + 1;
+    }
+
+    /** Sends the request's error counters as one daily rollup. */
+    public function flush_plugin_errors() {
+        if (empty($this->pending_errors)) {
+            return;
+        }
+        $counters = $this->pending_errors;
+        $this->pending_errors = array();
+        $this->track_rollup('plugin_error_summary', $counters, 'day');
+    }
+
+    /**
+     * Daily description of the runtime environment, as flat booleans and a
+     * bounded theme label. Answers "what does the plugin run alongside".
+     * Detection uses constants and classes only: no HTTP, no filesystem scans.
+     */
+    private function snapshot_environment() {
+        $flags = array(
+            'seo_yoast' => defined('WPSEO_VERSION'),
+            'seo_rankmath' => defined('RANK_MATH_VERSION'),
+            'seo_aioseo' => defined('AIOSEO_VERSION'),
+            'builder_elementor' => defined('ELEMENTOR_VERSION'),
+            'builder_divi' => function_exists('et_setup_theme') || class_exists('ET_Builder_Plugin'),
+            'builder_bricks' => defined('BRICKS_VERSION'),
+            'builder_beaver' => defined('FL_BUILDER_VERSION'),
+            'builder_brizy' => defined('BRIZY_VERSION'),
+            'builder_oxygen' => defined('CT_VERSION'),
+            'builder_avada' => class_exists('Avada'),
+            'cache_wp_rocket' => defined('WP_ROCKET_VERSION'),
+            'cache_w3tc' => defined('W3TC'),
+            'cache_litespeed' => defined('LSCWP_V'),
+            'cache_wp_super_cache' => function_exists('wp_cache_clear_cache'),
+            'cache_fastest_cache' => class_exists('WpFastestCache'),
+            'cache_autoptimize' => defined('AUTOPTIMIZE_PLUGIN_VERSION'),
+            'woocommerce_active' => class_exists('WooCommerce'),
+            'object_cache_persistent' => function_exists('wp_using_ext_object_cache') && wp_using_ext_object_cache(),
+            'wp_cron_disabled' => defined('DISABLE_WP_CRON') ? (bool) constant('DISABLE_WP_CRON') : false,
+            'block_theme' => function_exists('wp_is_block_theme') && wp_is_block_theme(),
+        );
+        $known_themes = array('astra', 'generatepress', 'kadence', 'oceanwp', 'hello-elementor', 'divi', 'avada', 'blocksy', 'neve', 'storefront', 'flatsome', 'bricks', 'twentytwentyfive', 'twentytwentyfour', 'twentytwentythree', 'twentytwentytwo');
+        $theme = function_exists('get_template') ? (string) get_template() : '';
+        $memory = function_exists('wp_convert_hr_to_bytes') ? (int) floor(wp_convert_hr_to_bytes((string) ini_get('memory_limit')) / 1048576) : 0;
+        $flags['theme'] = in_array($theme, $known_themes, true) ? $theme : 'other';
+        $flags['memory_limit_mb'] = $memory < 0 ? -1 : min(4096, $memory);
+        $this->track('site_environment_snapshot', $flags);
+    }
+
+    /**
+     * Daily counts of AI Agents (MCP) client keys. Counts only: no names,
+     * owners, IDs or token fragments. Expiry is derived at read time (there is
+     * no expiry cron), so this snapshot is the only source of the expired
+     * count. Skipped on sites that never created the keys table.
+     */
+    private function snapshot_mcp_keys() {
+        if (!class_exists('Metasync_MCP_Keys')) {
+            $keys_file = plugin_dir_path(dirname(__FILE__)) . 'wp-mcp-server/class-metasync-mcp-keys.php';
+            if (!file_exists($keys_file)) {
+                return;
+            }
+            require_once $keys_file;
+        }
+        $counts = Metasync_MCP_Keys::summary_counts();
+        if (is_array($counts)) {
+            $this->track('mcp_keys_snapshot', $counts);
+        }
+    }
+
+    /** Complete, stable sorted partitions, not a truncated option dump. */
+    private function snapshot_features($trigger) {
+        if (!$this->is_opted_in() || !$this->is_configured()) {
+            return false;
+        }
+        $states = array();
+        foreach ($this->settings_registry() as $module => $config) {
+            $value = $this->setting_value(get_option($config[0], null), $config[1], array());
+            foreach ($config[2] as $path => $spec) {
+                $states[$this->setting_id($module, $path)] = $this->toggle_state($this->setting_value($value, $path, $spec[0]) ?? $spec[0], $spec);
+            }
+        }
+        ksort($states);
+        $parts = array_chunk($states, self::FLAT_MAP_LIMIT, true);
+        $snapshot = uniqid('fs_', true);
+        foreach ($parts as $index => $part) {
+            if (!$this->track('feature_state_snapshot', array(
+                'schema_version' => self::FEATURE_SCHEMA_VERSION,
+                'snapshot_id' => $snapshot,
+                'trigger' => $trigger,
+                'partition' => $index + 1,
+                'partition_count' => count($parts),
+                'toggle_states' => $part,
+            ))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Bounded additions to legacy events; the existing count stays numeric. */
+    private function legacy_settings_details($module, $before, $after) {
+        $config = $this->settings_registry()[$module];
+        // Legacy callers pass section values rather than the full option.
+        $config[1] = '';
+        $details = $this->settings_changes($module, $config, $before, $after);
+        $details['changed_fields'] = array_slice($details['changed_fields'], 0, self::FLAT_MAP_LIMIT, true);
+        $details['toggle_states'] = array_intersect_key($details['toggle_states'], $details['changed_fields']);
+        return $details;
+    }
+
+    /**
      * Track deliberate settings saves without observing page views or renders.
      *
      * @param mixed $old_value Previous option value.
@@ -151,7 +657,7 @@ class Metasync_PostHog {
             if ($fields_changed < 1) {
                 continue;
             }
-            $properties = array('fields_changed' => $fields_changed);
+            $properties = array_merge(array('fields_changed' => $fields_changed), $this->legacy_settings_details($section, $before, $after));
             if ($config[1] === 'success') {
                 $properties['success'] = true;
             } else {
@@ -180,10 +686,10 @@ class Metasync_PostHog {
             // not a change worth reporting.
             return;
         }
-        self::feature('code_manipulation_settings_saved', array(
+        self::feature('code_manipulation_settings_saved', array_merge(array(
             'success' => true,
             'fields_changed' => $fields_changed,
-        ));
+        ), $this->legacy_settings_details('minification', $old_value, $new_value)));
     }
 
     /** @param array $before Previous fields. @param array $after New fields. @return int */
@@ -501,14 +1007,39 @@ class Metasync_PostHog {
      * summary event and the option row is cleaned up.
      */
     public function track_mcp_tool($name, $params, $result, $execution_time) {
-        if (!$this->is_opted_in() || !$this->is_write_tool($name)) {
+        if (!$this->is_opted_in()) {
             return;
         }
 
-        $tool = sanitize_key(str_replace('wordpress_', '', (string) $name));
-        $day = gmdate('Ymd');
+        // Reads are only counted (reserved '_read' key), never named.
+        $tool = $this->is_write_tool($name) ? sanitize_key(str_replace('wordpress_', '', (string) $name)) : '_read';
+        $this->bump_mcp_count($tool);
+    }
 
-        $count = get_option('metasync_ph_mcp_count_' . $day, array());
+    /**
+     * Count a non-success MCP outcome in the same daily summary. Fixed kinds
+     * only; no tool names, messages or identities.
+     *
+     * @param string $kind 'failed', 'throttled' or 'denied'.
+     */
+    public function track_mcp_outcome($kind) {
+        if (!$this->is_opted_in() || !in_array($kind, array('failed', 'throttled', 'denied'), true)) {
+            return;
+        }
+        $this->bump_mcp_count('_' . $kind);
+    }
+
+    private function bump_mcp_count($tool) {
+        $day = gmdate('Ymd');
+        $option = 'metasync_ph_mcp_count_' . $day;
+        // MCP calls may arrive concurrently. Re-read and flush under the same
+        // rollup lock so counts cannot overwrite each other or send twice.
+        if (!$this->acquire_rollup_lock('mcp_daily_summary')) {
+            return;
+        }
+
+        wp_cache_delete($option, 'options');
+        $count = get_option($option, array());
         if (!is_array($count)) {
             $count = array();
         }
@@ -517,13 +1048,19 @@ class Metasync_PostHog {
         }
 
         $count[$tool] = ($count[$tool] ?? 0) + 1;
-        update_option('metasync_ph_mcp_count_' . $day, $count, false);
+        update_option($option, $count, false);
+        $this->release_rollup_lock('mcp_daily_summary');
     }
 
     private function flush_mcp_daily_summary($day) {
         $counts = get_option('metasync_ph_mcp_count_' . $day, array());
         // Send first: deleting before a failed/no-op send would lose the counts.
         if (is_array($counts) && $counts !== array()) {
+            $reserved = array();
+            foreach (array('read', 'failed', 'throttled', 'denied') as $kind) {
+                $reserved[$kind] = (int) ($counts['_' . $kind] ?? 0);
+                unset($counts['_' . $kind]);
+            }
             arsort($counts);
             // Tool names are sanitize_key'd at write time (track_mcp_tool), so
             // the map is already analysis-safe; bound it so a hyper-active
@@ -534,6 +1071,10 @@ class Metasync_PostHog {
                 'total_calls' => array_sum($counts),
                 'tools' => $tools,
                 'tools_truncated' => count($counts) > count($tools),
+                'read_calls' => $reserved['read'],
+                'failed_calls' => $reserved['failed'],
+                'throttled_calls' => $reserved['throttled'],
+                'denied_calls' => $reserved['denied'],
             ));
         }
         delete_option('metasync_ph_mcp_count_' . $day);
@@ -689,6 +1230,27 @@ class Metasync_PostHog {
      * @param array  $properties Event properties.
      * @return void
      */
+    /**
+     * Fixed-list label of the active third-party SEO plugin (constants only,
+     * no queries). Safe to call from uninstall, where plugins may be unloaded.
+     */
+    public static function active_seo_plugin() {
+        if (defined('WPSEO_VERSION')) {
+            return 'yoast';
+        }
+        if (defined('RANK_MATH_VERSION')) {
+            return 'rankmath';
+        }
+        if (defined('AIOSEO_VERSION')) {
+            return 'aioseo';
+        }
+        return 'none';
+    }
+
+    public static function mcp_outcome($kind) {
+        self::get_instance()->track_mcp_outcome($kind);
+    }
+
     public static function feature($event, $properties = array()) {
         self::dispatch('metasync_analytics_event', $event, $properties);
     }

@@ -361,7 +361,7 @@ class Metasync_Redirection
                 // If $result === false, regex is invalid - skip silently
             } else {
                 // Check if source has wildcard
-                $has_wildcard = strpos($normalized_source, '*') !== false;
+                $has_wildcard = $pattern_type !== 'contain' && strpos($normalized_source, '*') !== false;
 
                 if ($has_wildcard) {
                     // Handle wildcard pattern
@@ -430,19 +430,31 @@ class Metasync_Redirection
             }
 
             if ($match_found) {
-                $this->db_redirection->update_counter($row);
-
                 if ($row->http_code === '410') {
+                    $this->db_redirection->update_counter($row);
                     status_header(410);
                     die;
                 }
                 if ($row->http_code === '451') {
+                    $this->db_redirection->update_counter($row);
                     status_header(451, 'Unavailable For Legal Reasons');
                     die;
                 }
                 if ($row->url_redirect_to) {
                     // Replace wildcards or $1 placeholders in destination URL
                     $destination = $this->process_destination_url($row->url_redirect_to, $captured_path);
+                    // Self-loop backstop: a row whose own pattern re-matches its
+                    // destination can never terminate. A start rule /shop ->
+                    // /shop/all answers the redirect target too, and a wildcard
+                    // row grows /blog/new/new/... on every hop. Serve the
+                    // request instead of redirecting; this also neutralizes bad
+                    // rows that predate the save-time pattern-aware check.
+                    if ($this->destination_reenters_row($row, $destination)) {
+                        return false;
+                    }
+                    // Count only redirects that are actually issued; rows the
+                    // backstop suppresses must not inflate their own hits.
+                    $this->db_redirection->update_counter($row);
                     $destination = $this->append_query_string($destination, $incoming_query);
                     $is_exact = isset($row->pattern_type) && $row->pattern_type === 'exact';
                     if (get_option('metasync_allow_external_redirects', 0) && $is_exact) {
@@ -471,6 +483,10 @@ class Metasync_Redirection
                         $this->safe_redirect_to_destination(wp_validate_redirect($checked, home_url()), $row->http_code);
                     }
                     // Both branches terminate inside safe_redirect_to_destination().
+                } else {
+                    // Matched but nothing to redirect to: keep counting the hit
+                    // (pre-existing behavior for inert rows).
+                    $this->db_redirection->update_counter($row);
                 }
                 // Match found and processed, return true to stop checking other rules
                 return true;
@@ -479,6 +495,101 @@ class Metasync_Redirection
 
         // No match found
         return false;
+    }
+
+    /**
+     * Runtime self-loop backstop for source_url_redirection().
+     *
+     * Returns true when $destination is on this site and the given row's own
+     * source pattern matches the destination's path, i.e. after redirecting,
+     * the follow-up request would fire this same row again (an exact or start
+     * self-match answers itself; a wildcard match grows the path each hop).
+     * External destinations can never re-enter this site's rules, so they are
+     * exempt. When the row's pattern does re-claim the destination, the
+     * runtime dispatch order decides the outcome: exact rows are consulted
+     * first and pattern rows newest-first, so a higher-priority row that also
+     * claims the destination intercepts the chain and the redirect is allowed
+     * to proceed; only a destination nothing else claims (or that this row
+     * itself would claim) is suppressed.
+     *
+     * @param object $row         Redirect row about to fire.
+     * @param string $destination Processed destination URL or path.
+     * @return bool True when following the redirect would re-enter this row.
+     */
+    private function destination_reenters_row($row, $destination)
+    {
+        $destination = (string) $destination;
+        if ($destination === '') {
+            return false;
+        }
+
+        $host = wp_parse_url($destination, PHP_URL_HOST);
+        if (is_string($host) && $host !== '') {
+            $home_host = wp_parse_url(home_url(), PHP_URL_HOST);
+            if (strcasecmp($host, (string) $home_host) !== 0) {
+                return false;
+            }
+        }
+
+        $qpos = strpos($destination, '?');
+        $path = $qpos === false ? $destination : substr($destination, 0, $qpos);
+        // The runtime decodes the request URI and never echoes fragments back,
+        // so compare the destination the way the next request would arrive.
+        $path = $this->normalize_uri_path($this->strip_fragment_and_decode($path));
+
+        if ($this->get_destination_for_row_and_uri($row, $path) === null) {
+            return false;
+        }
+
+        $claimer = $this->first_redirect_claiming_uri($path);
+        return $claimer === null || (int) $claimer->id === (int) $row->id;
+    }
+
+    /**
+     * Find the row the runtime dispatcher would use for a URI: the exact
+     * index first, then pattern rows in stored (newest-first) order — the
+     * same lookup handle_template_redirect() performs. Null when nothing
+     * claims the URI.
+     *
+     * @param string $uri Request path (already query-stripped).
+     * @return object|null Claiming row, or null.
+     */
+    private function first_redirect_claiming_uri($uri)
+    {
+        $this->ensure_redirect_index();
+
+        $normalized = $this->normalize_uri_path($uri);
+        if (isset($this->exact_index[$normalized])) {
+            return $this->exact_index[$normalized];
+        }
+
+        foreach ($this->pattern_index as $candidate) {
+            if ($this->get_destination_for_row_and_uri($candidate, $uri) !== null) {
+                return $candidate;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Normalize a destination path the way the next request would arrive:
+     * drop the fragment (browsers never send it back) and percent-decode
+     * (handle_template_redirect() rawurldecodes the request URI before
+     * matching, so a stored '/a%2Bb' destination re-enters as '/a+b').
+     *
+     * @param string $path Destination path or URL fragment-bearing string.
+     * @return string Decoded, fragment-free path.
+     */
+    private function strip_fragment_and_decode($path)
+    {
+        $path = (string) $path;
+        $fpos = strpos($path, '#');
+        if ($fpos !== false) {
+            $path = substr($path, 0, $fpos);
+        }
+        $decoded = rawurldecode($path);
+        return $decoded !== '' ? $decoded : $path;
     }
 
     /**
@@ -618,13 +729,23 @@ class Metasync_Redirection
      * Read-only: no DB writes, no side effects. Reuses
      * get_redirect_destination_for_uri() so chain traversal matches the read path.
      *
-     * @param string     $source      Source URL or path being created
-     * @param string     $destination Destination URL or path being created
-     * @param array|null $chain       Out param populated with the visited URI chain
-     * @param int|null   $max_hops    Optional hop budget; defaults to filter `metasync_redirect_loop_max_hops` (5)
+     * The check is pattern-aware: the unsaved rule is wrapped in a pseudo row
+     * and evaluated by the same matcher the runtime uses
+     * (get_destination_for_row_and_uri()), so a start rule /shop -> /shop/all,
+     * a contain rule /old -> /old-archive/, or a wildcard rule /blog/* ->
+     * /blog/new/* (each of which re-matches its own destination at runtime)
+     * is rejected instead of looping with ERR_TOO_MANY_REDIRECTS or growing
+     * /blog/new/new/... on every hop.
+     *
+     * @param string      $source         Source URL or path being created
+     * @param string      $destination    Destination URL or path being created
+     * @param array|null  $chain          Out param populated with the visited URI chain
+     * @param int|null    $max_hops       Optional hop budget; defaults to filter `metasync_redirect_loop_max_hops` (5)
+     * @param string      $pattern_type   Match type of the new rule (exact|contain|start|end|wildcard|regex)
+     * @param string|null $regex_pattern  Regex source when $pattern_type is 'regex'
      * @return bool True if a loop or budget overrun is detected
      */
-    public function would_create_loop($source, $destination, &$chain = null, $max_hops = null)
+    public function would_create_loop($source, $destination, &$chain = null, $max_hops = null, $pattern_type = 'exact', $regex_pattern = null)
     {
         if ($max_hops === null) {
             $max_hops = (int) apply_filters('metasync_redirect_loop_max_hops', 5);
@@ -634,13 +755,95 @@ class Metasync_Redirection
         }
 
         $source_uri = $this->normalize_uri_path($source);
-        $current = $this->normalize_uri_path($destination);
-        $chain = array($source_uri, $current);
 
-        // Trivial direct loop: redirect points back at itself
+        // Pseudo row representing the rule about to be saved, in the exact
+        // storage shape the matcher reads: source path => per-source match
+        // type, plus the row-level fallbacks. A leading slash keeps the array
+        // key a string so the legacy numeric-key remap in the matcher cannot
+        // reinterpret it — except for full-URL sources, which must keep their
+        // scheme so the matcher's full-URL path extraction treats the pseudo
+        // row exactly like the stored row (a prefixed "/https://..." key
+        // never matches anything and silently disables the pattern check).
+        $source_key = (string) $source;
+        if ($source_key !== '' && $source_key[0] !== '/' && strpos($source_key, 'http') !== 0) {
+            $source_key = '/' . $source_key;
+        }
+        $new_row = (object) array(
+            'sources_from' => serialize(array($source_key => $pattern_type)),
+            'pattern_type' => $pattern_type,
+            'regex_pattern' => $regex_pattern,
+            'url_redirect_to' => (string) $destination,
+            'http_code' => 301,
+        );
+
+        // Trivial direct loop: redirect points back at itself. Runs before
+        // the external-host exemption so an exact rule pointing at its own
+        // path on another host (/a -> https://elsewhere.example/a) stays
+        // rejected, as it was before the pattern-aware check existed.
+        $probe_dest = $this->process_destination_url((string) $destination, 'metasync-loop-probe');
+        $current = $this->normalize_uri_path($this->strip_fragment_and_decode($probe_dest));
         if ($current === $source_uri) {
+            $chain = array($source_uri, $current);
             return true;
         }
+
+        // An off-site destination can never re-enter this site's rules, so
+        // neither the chain walk nor the self-match probe applies to it. The
+        // trivial check above still ran on its path, preserving the exact-rule
+        // rejection that predates the pattern-aware check.
+        $dest_host = wp_parse_url((string) $destination, PHP_URL_HOST);
+        if (is_string($dest_host) && $dest_host !== '') {
+            $home_host = wp_parse_url(home_url(), PHP_URL_HOST);
+            if (strcasecmp($dest_host, (string) $home_host) !== 0) {
+                $chain = array($source_uri, $current);
+                return false;
+            }
+        }
+
+        // Placeholder destinations must be probed with several sentinel
+        // segments: a single alpha probe is invisible to restrictive capture
+        // classes (a "^/b/(\d+)" rule never matches "metasync-loop-probe"),
+        // which let digit-only regex loops through both this check and the
+        // per-row runtime backstop. A digit and a hyphenated segment close
+        // every realistic class. Exotic classes ([A-Z] only, fixed-length,
+        // ...) remain undetectable at save time and stay the backstop's
+        // residual responsibility. Placeholder-free destinations are
+        // probe-invariant, so they run a single walk.
+        $probes = array('metasync-loop-probe', '1', 'x-y');
+        if (strpos((string) $destination, '*') === false && strpos((string) $destination, '$1') === false) {
+            $probes = array('metasync-loop-probe');
+        }
+
+        $chain = array($source_uri, $current);
+        foreach ($probes as $probe_segment) {
+            $probe_dest = $this->process_destination_url((string) $destination, $probe_segment);
+            $current = $this->normalize_uri_path($this->strip_fragment_and_decode($probe_dest));
+            if ($this->probe_walk_reenters($new_row, $source_uri, $current, $max_hops, $walk)) {
+                $chain = $walk;
+                return true;
+            }
+            $chain = $walk;
+        }
+        return false;
+    }
+
+    /**
+     * Follow the redirect chain from one probe destination of a rule being
+     * saved. True when the walk re-enters the new rule, returns to its
+     * source, or exhausts the hop budget without resolving; false when the
+     * chain terminates or runs into a pre-existing cycle that never involves
+     * the new rule.
+     *
+     * @param object     $new_row    Pseudo row for the unsaved rule
+     * @param string     $source_uri Normalized source path of the new rule
+     * @param string     $current    Normalized probe destination to start from
+     * @param int        $max_hops   Hop budget
+     * @param array      $walk       Out param populated with the visited chain
+     * @return bool True when this probe exposes a loop
+     */
+    private function probe_walk_reenters($new_row, $source_uri, $current, $max_hops, &$walk)
+    {
+        $walk = array($source_uri, $current);
 
         $seen = array();
         for ($i = 0; $i < $max_hops; $i++) {
@@ -650,6 +853,18 @@ class Metasync_Redirection
             }
             $seen[$current] = true;
 
+            // Sources match on the path only; strip a destination query the
+            // same way get_redirect_destination_for_uri() does before probing.
+            $qpos = strpos($current, '?');
+            $match_uri = $qpos === false ? $current : substr($current, 0, $qpos);
+
+            // Saved rules are consulted first, mirroring runtime dispatch: a
+            // saved row that claims this hop (exact rows outrank everything,
+            // and the resolver follows older pattern rows too) intercepts the
+            // follow-up request before the unsaved rule ever sees it, so the
+            // chain continues through that row instead of re-entering the new
+            // rule. Concretely: start /shop -> /shop/all is fine when an exact
+            // /shop/all -> /products-page row terminates the chain.
             // Try matching with and without trailing slash to handle inconsistent storage
             $dest = $this->get_redirect_destination_for_uri($current);
             if ($dest === null) {
@@ -659,12 +874,17 @@ class Metasync_Redirection
                 }
             }
             if ($dest === null) {
-                return false;
+                // Nothing saved claims this hop, so the unsaved rule — the
+                // newest pattern row once stored — is what the follow-up
+                // request would hit. On the first iteration this is the direct
+                // self-match; later it catches chains that lead back onto a
+                // URI the new rule would fire on again.
+                return $this->get_destination_for_row_and_uri($new_row, $match_uri) !== null;
             }
 
             $current = $this->normalize_uri_path($dest);
 
-            $chain[] = $current;
+            $walk[] = $current;
 
             if ($current === $source_uri) {
                 return true;
@@ -678,14 +898,19 @@ class Metasync_Redirection
     /**
      * Validate that a redirect would not create a loop.
      *
-     * @param string $source      Source URL or path
-     * @param string $destination Destination URL or path
+     * @param string      $source        Source URL or path
+     * @param string      $destination   Destination URL or path
+     * @param string      $pattern_type  Match type of the rule being validated
+     * @param string|null $regex_pattern Regex source when $pattern_type is 'regex'
      * @return string|null Null if no loop, error message string if loop detected
      */
-    public function validate_no_loop($source, $destination) {
+    public function validate_no_loop($source, $destination, $pattern_type = 'exact', $regex_pattern = null) {
         $chain = [];
-        if ($this->would_create_loop($source, $destination, $chain)) {
-            return 'Redirect would create a loop: ' . implode(' → ', $chain);
+        if ($this->would_create_loop($source, $destination, $chain, null, $pattern_type, $regex_pattern)) {
+            // The internal walk probes placeholder destinations with a sentinel
+            // segment; surface the placeholder the admin actually typed.
+            $display = str_replace('metasync-loop-probe', '*', implode(' → ', $chain));
+            return 'Redirect would create a loop: ' . $display;
         }
         return null;
     }
@@ -1135,7 +1360,7 @@ class Metasync_Redirection
                 }
             } else {
                 // Non-regex: check for * in source (wildcard) or use exact/contain/start/end
-                $has_wildcard = strpos($normalized_source, '*') !== false;
+                $has_wildcard = $pattern_type !== 'contain' && strpos($normalized_source, '*') !== false;
                 if ($has_wildcard) {
                     // Wildcard: e.g. /old/* matches /old/page and captures "page" for destination
                     $match_result = $this->match_wildcard($normalized_source, $normalized_uri);

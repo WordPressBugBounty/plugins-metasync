@@ -738,7 +738,9 @@ class MetaSync_Sentry_WordPress {
         $context = [
             'wp_url' => home_url(),
             'plugin_version' => $this->release,
-            'plugin_name' => 'Search Engine Labs SEO (MetaSync)',
+            'plugin_name' => class_exists('Metasync')
+                ? Metasync::get_effective_plugin_name()
+                : 'Search Atlas',
             'wordpress_version' => get_bloginfo('version'),
             'site_title' => get_bloginfo('name'),
             'site_admin_email' => get_bloginfo('admin_email'),
