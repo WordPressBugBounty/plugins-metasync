@@ -136,7 +136,8 @@ class Metasync_Otto_Persistence_Settings {
                         'value' => [
                             'required' => true,
                             'type' => 'boolean',
-                            'sanitize_callback' => 'rest_sanitize_boolean',
+                            'validate_callback' => [__CLASS__, 'validate_bool_value'],
+                            'sanitize_callback' => [__CLASS__, 'parse_bool'],
                         ],
                     ],
                 ],
@@ -153,7 +154,8 @@ class Metasync_Otto_Persistence_Settings {
             $args[$key] = [
                 'required' => false,
                 'type' => 'boolean',
-                'sanitize_callback' => 'rest_sanitize_boolean',
+                'validate_callback' => [__CLASS__, 'validate_bool_value'],
+                'sanitize_callback' => [__CLASS__, 'parse_bool'],
                 'description' => sprintf('Whether to persist %s to native WordPress fields', str_replace('_', ' ', $key)),
             ];
         }
@@ -222,12 +224,71 @@ class Metasync_Otto_Persistence_Settings {
 
     /**
      * Validate setting key exists
-     * 
+     *
      * @param string $key
      * @return bool
      */
     public function validate_setting_key($key) {
         return array_key_exists($key, self::$default_settings);
+    }
+
+    /**
+     * Parse a persistence-flag value into a strict boolean.
+     *
+     * Both REST routes and the MCP update tool share this parser so every
+     * surface agrees on which value forms mean true and which mean false.
+     * rest_sanitize_boolean() maps every string except 'false' and '0' to
+     * true, so a caller asking to disable a flag with "no" or "off" would
+     * silently enable it. Anything this parser does not recognize returns
+     * null so callers can reject the request instead of guessing a boolean.
+     *
+     * @param mixed $value Raw value from a request or tool call.
+     * @return bool|null Strict boolean, or null when the value is unrecognized.
+     */
+    public static function parse_bool($value) {
+        if (is_bool($value)) {
+            return $value;
+        }
+        if (is_int($value) || is_float($value)) {
+            return ($value == 0 || $value == 1) ? (bool) $value : null;
+        }
+        if (!is_string($value)) {
+            return null;
+        }
+        $value = strtolower(trim($value));
+        if (in_array($value, ['true', '1', 'yes', 'on'], true)) {
+            return true;
+        }
+        if (in_array($value, ['false', '0', 'no', 'off', ''], true)) {
+            return false;
+        }
+        return null;
+    }
+
+    /**
+     * REST validate callback for persistence-flag values.
+     *
+     * Declaring an explicit validate_callback replaces WordPress' own
+     * boolean schema check, which would reject the accepted string forms
+     * ("yes"/"no", "on"/"off") with a 400 before the shared parser could
+     * read them. Unrecognized values fail validation here so the stored
+     * setting is never changed by a request the parser cannot interpret.
+     *
+     * @param mixed $value Raw parameter value.
+     * @return true|WP_Error
+     */
+    public static function validate_bool_value($value) {
+        if (self::parse_bool($value) === null) {
+            return new WP_Error(
+                'rest_invalid_param',
+                sprintf(
+                    'Invalid boolean value %s. Use true/false, 1/0, yes/no, or on/off.',
+                    is_scalar($value) ? var_export($value, true) : gettype($value)
+                ),
+                ['status' => 400]
+            );
+        }
+        return true;
     }
 
     /**
@@ -277,17 +338,20 @@ class Metasync_Otto_Persistence_Settings {
                 continue;
             }
 
-            # Convert to boolean safely
-            $bool_value = false;
-            if (is_bool($value)) {
-                $bool_value = $value;
-            } elseif (is_string($value)) {
-                $bool_value = in_array(strtolower($value), ['true', '1', 'yes'], true);
-            } elseif (is_numeric($value)) {
-                $bool_value = (bool) $value;
-            } else {
-                # Use filter_var for other types
-                $bool_value = filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) ?? false;
+            # Convert through the shared strict parser. Values that sanitization
+            # already converted arrive as booleans. Reject unrecognized values
+            # here as well as in the route validator so direct/internal handler
+            # calls cannot report success while silently skipping a typo.
+            $bool_value = self::parse_bool($value);
+
+            if ($bool_value === null) {
+                return new WP_REST_Response([
+                    'success' => false,
+                    'message' => sprintf(
+                        'Invalid boolean value for setting "%s". Use true/false, 1/0, yes/no, or on/off.',
+                        $key
+                    ),
+                ], 400);
             }
 
             $current_settings[$key] = $bool_value;
@@ -361,16 +425,20 @@ class Metasync_Otto_Persistence_Settings {
             ], 400);
         }
 
-        # Convert to boolean safely
-        $bool_value = false;
-        if (is_bool($value)) {
-            $bool_value = $value;
-        } elseif (is_string($value)) {
-            $bool_value = in_array(strtolower($value), ['true', '1', 'yes'], true);
-        } elseif (is_numeric($value)) {
-            $bool_value = (bool) $value;
-        } else {
-            $bool_value = filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) ?? false;
+        # Convert through the shared strict parser. Values that sanitize
+        # already converted arrive as booleans; an unrecognized value is
+        # rejected with a 400 so the stored setting is left unchanged
+        # instead of being coerced to the opposite of what was asked.
+        $bool_value = self::parse_bool($value);
+
+        if ($bool_value === null) {
+            return new WP_REST_Response([
+                'success' => false,
+                'message' => sprintf(
+                    'Invalid boolean value for setting "%s". Use true/false, 1/0, yes/no, or on/off.',
+                    $key
+                ),
+            ], 400);
         }
 
         # Update the specific setting

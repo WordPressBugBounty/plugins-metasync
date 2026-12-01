@@ -22,6 +22,27 @@ class Metasync_Settings_Registration
     {
         self::$allow_recovery_password_write = (bool) $allow;
     }
+
+    /**
+     * While set, sanitize() must not decide the white-label presentation
+     * flag. The AJAX save handler writes the option BEFORE it applies the
+     * submitted white-label section (API-key handling), and those
+     * intermediate writes re-enter sanitize() carrying the STORED section
+     * with the SUBMITTED general keys — deciding the flag there poisons the
+     * final write (a stale company name re-arms it; a cleared-but-not-yet-
+     * saved branding state drops it). Returns the previous value so callers
+     * can restore it.
+     *
+     * @param bool $defer
+     * @return bool
+     */
+    public static function defer_whitelabel_flag_decision($defer)
+    {
+        $previous = self::$defer_whitelabel_flag_decision;
+        self::$defer_whitelabel_flag_decision = (bool) $defer;
+        return $previous;
+    }
+    private static $defer_whitelabel_flag_decision = false;
     private static $settings_recovery_lock_owner = '';
     private static $abort_locked_settings_update = false;
     private static $defer_settings_recovery_lock_release = false;
@@ -543,14 +564,14 @@ class Metasync_Settings_Registration
         // Archive Indexation Control Fields
         add_settings_field(
             'noindex_empty_archives',
-            'Disallow Empty Archives',
+            'Noindex Empty Archives',
             function() use ($option_key) {
                 $noindex_empty_archives = Metasync::get_option('seo_controls')['noindex_empty_archives'] ?? 'false';
                 printf(
                     '<input type="checkbox" id="noindex_empty_archives" name="%s[seo_controls][noindex_empty_archives]" value="true" %s />', esc_attr($option_key),
                     isset($noindex_empty_archives) && $noindex_empty_archives == 'true' ? 'checked' : ''
                 );
-                echo '<span class="description"><strong>Empty Archives:</strong> When checked, automatically adds noindex to category, tag, author, and format archive pages that have no posts. Once posts are added to these archives, they will automatically be allowed for indexing. This prevents thin content pages from being indexed.</span>';
+                echo '<span class="description"><strong>Empty Archives:</strong> When checked, automatically adds noindex to category, tag, author, and format archive pages that have no posts. This does not block crawling in robots.txt. Once posts are added to these archives, they will automatically be allowed for indexing. This prevents thin content pages from being indexed.</span>';
             },
             $page_slug . '_seo-controls',
             $SECTION_SEO_CONTROLS
@@ -558,14 +579,14 @@ class Metasync_Settings_Registration
 
         add_settings_field(
             'index_date_archives',
-            'Disallow Date Archives',
+            'Noindex Date Archives',
             function() use ($option_key) {
                 $index_date_archives = Metasync::get_option('seo_controls')['index_date_archives'] ?? 'false';
                 printf(
                     '<input type="checkbox" id="index_date_archives" name="%s[seo_controls][index_date_archives]" value="true" %s />', esc_attr($option_key),
                     isset($index_date_archives) && $index_date_archives == 'true' ? 'checked' : ''
                 );
-                echo '<span class="description"><strong>Date Archives:</strong> When checked, prevents search engines from indexing date-based archive pages (e.g., /2024/01/, /2024/01/15/). These pages often have thin content and can dilute your site\'s SEO value. Recommended for most sites.</span>';
+                echo '<span class="description"><strong>Date Archives:</strong> When checked, adds a noindex robots meta tag to date-based archive pages (e.g., /2024/01/, /2024/01/15/). This does not block crawling in robots.txt. These pages often have thin content and can dilute your site\'s SEO value. Recommended for most sites.</span>';
             },
             $page_slug . '_seo-controls',
             $SECTION_SEO_CONTROLS
@@ -573,14 +594,14 @@ class Metasync_Settings_Registration
 
         add_settings_field(
             'index_tag_archives',
-            'Disallow Tag Archives',
+            'Noindex Tag Archives',
             function() use ($option_key) {
                 $index_tag_archives = Metasync::get_option('seo_controls')['index_tag_archives'] ?? 'false';
                 printf(
                     '<input type="checkbox" id="index_tag_archives" name="%s[seo_controls][index_tag_archives]" value="true" %s />', esc_attr($option_key),
                     isset($index_tag_archives) && $index_tag_archives == 'true' ? 'checked' : ''
                 );
-                echo '<span class="description"><strong>Tag Archives:</strong> When checked, prevents search engines from indexing tag archive pages (e.g., /tag/technology/). Useful if you have many low-quality tag pages or want to focus on category-based organization instead.</span>';
+                echo '<span class="description"><strong>Tag Archives:</strong> When checked, adds a noindex robots meta tag to tag archive pages (e.g., /tag/technology/). This does not block crawling in robots.txt. Useful if you have many low-quality tag pages or want to focus on category-based organization instead.</span>';
             },
             $page_slug . '_seo-controls',
             $SECTION_SEO_CONTROLS
@@ -588,14 +609,14 @@ class Metasync_Settings_Registration
 
         add_settings_field(
             'index_author_archives',
-            'Disallow Author Archives',
+            'Noindex Author Archives',
             function() use ($option_key) {
                 $index_author_archives = Metasync::get_option('seo_controls')['index_author_archives'] ?? 'false';
                 printf(
                     '<input type="checkbox" id="index_author_archives" name="%s[seo_controls][index_author_archives]" value="true" %s />', esc_attr($option_key),
                     isset($index_author_archives) && $index_author_archives == 'true' ? 'checked' : ''
                 );
-                echo '<span class="description"><strong>Author Archives:</strong> When checked, prevents search engines from indexing author archive pages (e.g., /author/john-doe/). Recommended for single-author sites or when author pages don\'t provide unique value. Multi-author sites may want to keep this unchecked.</span>';
+                echo '<span class="description"><strong>Author Archives:</strong> When checked, adds a noindex robots meta tag to author archive pages (e.g., /author/john-doe/). This does not block crawling in robots.txt. Recommended for single-author sites or when author pages don\'t provide unique value. Multi-author sites may want to keep this unchecked.</span>';
             },
             $page_slug . '_seo-controls',
             $SECTION_SEO_CONTROLS
@@ -603,14 +624,14 @@ class Metasync_Settings_Registration
 
         add_settings_field(
             'index_format_archives',
-            'Disallow Format Archives',
+            'Noindex Format Archives',
             function() use ($option_key) {
                 $index_format_archives = Metasync::get_option('seo_controls')['index_format_archives'] ?? 'false';
                 printf(
                     '<input type="checkbox" id="index_format_archives" name="%s[seo_controls][index_format_archives]" value="true" %s />', esc_attr($option_key),
                     isset($index_format_archives) && $index_format_archives == 'true' ? 'checked' : ''
                 );
-                echo '<span class="description"><strong>Format Archives:</strong> When checked, prevents search engines from indexing post format archive pages (e.g., /type/aside/, /type/gallery/). These are rarely useful for SEO and can create duplicate content issues. Recommended for most sites.</span>';
+                echo '<span class="description"><strong>Format Archives:</strong> When checked, adds a noindex robots meta tag to post format archive pages (e.g., /type/aside/, /type/gallery/). This does not block crawling in robots.txt. These are rarely useful for SEO and can create duplicate content issues. Recommended for most sites.</span>';
             },
             $page_slug . '_seo-controls',
             $SECTION_SEO_CONTROLS
@@ -618,14 +639,14 @@ class Metasync_Settings_Registration
 
         add_settings_field(
             'index_category_archives',
-            'Disallow Category Archives',
+            'Noindex Category Archives',
             function() use ($option_key) {
                 $index_category_archives = Metasync::get_option('seo_controls')['index_category_archives'] ?? 'false';
                 printf(
                     '<input type="checkbox" id="index_category_archives" name="%s[seo_controls][index_category_archives]" value="true" %s />', esc_attr($option_key),
                     isset($index_category_archives) && $index_category_archives == 'true' ? 'checked' : ''
                 );
-                echo '<span class="description"><strong>Category Archives:</strong> When checked, prevents search engines from indexing category archive pages (e.g., /category/news/). This may be useful if your category pages have thin content or if you want to consolidate SEO value on main pages instead. Use with caution as category pages can be valuable for site organization.</span>';
+                echo '<span class="description"><strong>Category Archives:</strong> When checked, adds a noindex robots meta tag to category archive pages (e.g., /category/news/). This does not block crawling in robots.txt. This may be useful if your category pages have thin content or if you want to consolidate SEO value on main pages instead. Use with caution as category pages can be valuable for site organization.</span>';
             },
             $page_slug . '_seo-controls',
             $SECTION_SEO_CONTROLS
@@ -653,7 +674,7 @@ class Metasync_Settings_Registration
             function(){
                 echo '</div>'; // Close main Indexation Control card
                 echo '<div class="dashboard-card" style="margin-top: 20px;">';
-                echo '<h2>Advanced Settings</h2>';
+                echo '<h2>SEO Plugin Compatibility</h2>';
                 echo '<p style="color: var(--dashboard-text-secondary); margin-bottom: 20px;">Configure how ' . esc_html(Metasync_Settings_Registration::instance()->get_effective_menu_title()) . ' interacts with other SEO plugins.</p>';
             },
             $page_slug . '_seo-controls' // Page
@@ -679,10 +700,10 @@ class Metasync_Settings_Registration
             $SECTION_SEO_CONTROLS_INSTANT_INDEX, // ID
             '', // Title - will be handled by custom rendering
             function(){
-                echo '</div>'; // Close Advanced Settings card
+                echo '</div>'; // Close SEO Plugin Compatibility card
                 echo '<div class="dashboard-card" style="margin-top: 20px;">';
                 echo '<h2>Google Instant Indexing</h2>';
-                echo '<p style="color: var(--dashboard-text-secondary); margin-bottom: 20px;">Configure Google Indexing API for faster URL indexing. Enable this feature to access the Instant Indexing page.</p>';
+                echo '<p style="color: var(--dashboard-text-secondary); margin-bottom: 20px;">Configure Google Indexing API for faster URL indexing. Enable this feature, then configure it in the settings below.</p>';
             },
             $page_slug . '_seo-controls' // Page
         );
@@ -1535,8 +1556,12 @@ class Metasync_Settings_Registration
             'whitelabel_logo_light_url',
             'Logo (Light Theme)' . Metasync::get_tooltip_icon_html('wl_logo_light_tooltip', 'Your logo shown in the admin dashboard when it\'s set to light mode. Leave blank to use the default logo.'),
             function() use ($option_key) {
-                $whitelabel_settings = Metasync::get_whitelabel_settings();
-                $value = $whitelabel_settings['logo_light'] ?? '';
+                // Prefill from the EFFECTIVE value (the legacy whitelabel.logo
+                // key included) rather than the raw logo_light key: the form
+                // must show what the dashboard actually renders, so leaving
+                // the field untouched cannot silently drop a logo while
+                // clearing it remains a real, persisted clear.
+                $value = (string) Metasync::get_whitelabel_logo_light();
                 echo '<input type="url" name="' . esc_attr($option_key) . '[whitelabel][logo_light]" value="' . esc_attr($value) . '" size="60" />';
                 printf('<p class="description">Displayed when the admin UI is in light mode. Leave blank to use the default %s logo.</p>', esc_html(Metasync::get_effective_plugin_name()));
             },
@@ -1548,8 +1573,8 @@ class Metasync_Settings_Registration
             'whitelabel_logo_dark_url',
             'Logo (Dark Theme)' . Metasync::get_tooltip_icon_html('wl_logo_dark_tooltip', 'Your logo shown in the admin dashboard when it\'s set to dark mode. Leave blank to use the default logo.'),
             function() use ($option_key) {
-                $whitelabel_settings = Metasync::get_whitelabel_settings();
-                $value = $whitelabel_settings['logo_dark'] ?? '';
+                // Same effective prefill as the light-theme field above.
+                $value = (string) Metasync::get_whitelabel_logo_dark();
                 echo '<input type="url" name="' . esc_attr($option_key) . '[whitelabel][logo_dark]" value="' . esc_attr($value) . '" size="60" />';
                 printf('<p class="description">Displayed when the admin UI is in dark mode. Leave blank to use the default %s logo.</p>', esc_html(Metasync::get_effective_plugin_name()));
             },
@@ -1865,6 +1890,10 @@ class Metasync_Settings_Registration
             function() use ($option_key) {
                 $schema = Metasync::get_option('schema') ?? [];
                 $value = $schema['website_searchbox'] ?? false;
+                // Hidden companion: an unchecked box is absent from the POST,
+                // so this makes the key always present ('0') and lets the box
+                // be unchecked through the layered merge in sanitize().
+                printf('<input type="hidden" name="%s[schema][website_searchbox]" value="0" />', esc_attr($option_key));
                 printf(
                     '<input type="checkbox" name="%s[schema][website_searchbox]" value="1" %s />', esc_attr($option_key),
                     checked($value, true, false)
@@ -1890,11 +1919,15 @@ class Metasync_Settings_Registration
             function() use ($option_key) {
                 $schema = Metasync::get_option('schema') ?? [];
                 $value = $schema['override_woocommerce_schema'] ?? false;
+                // Hidden companion: an unchecked box is absent from the POST,
+                // so this makes the key always present ('0') and lets the box
+                // be unchecked through the layered merge in sanitize().
+                printf('<input type="hidden" name="%s[schema][override_woocommerce_schema]" value="0" />', esc_attr($option_key));
                 printf(
                     '<input type="checkbox" name="%s[schema][override_woocommerce_schema]" value="1" %s />', esc_attr($option_key),
                     checked($value, true, false)
                 );
-                echo '<span class="description">When unchecked (default), ' . esc_html(Metasync::get_effective_plugin_name()) . ' suppresses its Product schema when WooCommerce is active to avoid duplication. Check to override WooCommerce\'s native Product schema.</span>';
+                echo '<span class="description">When unchecked (default), ' . esc_html(Metasync::get_effective_plugin_name()) . ' emits no Product schema on WooCommerce product pages. When checked, ' . esc_html(Metasync::get_effective_plugin_name()) . '\'s Product schema replaces WooCommerce\'s instead of adding a second copy.</span>';
             },
             $schema_page,
             'metasync_schema_compat'
@@ -2102,6 +2135,157 @@ class Metasync_Settings_Registration
     private static function coerce_to_array($value)
     {
         return is_array($value) ? $value : array();
+    }
+
+    /**
+     * Whether a value is a non-empty string ("string-aware" so a stored
+     * literal "0" still counts as content).
+     *
+     * @param mixed $value
+     * @return bool
+     */
+    private static function value_is_nonempty_string($value)
+    {
+        return is_string($value) && $value !== '';
+    }
+
+    /**
+     * Sanitize posted Quick Links rows (up to 5).
+     *
+     * Shared by the native options.php sanitizer and the AJAX save handler
+     * so clearing a row through the normal JavaScript save persists the
+     * clear exactly like a no-JS submit does. Rows without a URL are
+     * dropped (a blank row means "removed").
+     *
+     * @param mixed $posted
+     * @return array
+     */
+    private static function sanitize_quick_links($posted)
+    {
+        $sanitized_links = array();
+        if (!is_array($posted)) {
+            return $sanitized_links;
+        }
+        foreach (array_slice($posted, 0, 5) as $link) {
+            $url = (isset($link['url']) && is_string($link['url'])) ? esc_url_raw(trim($link['url'])) : '';
+            if ($url === '') {
+                continue; // skip blank rows
+            }
+            $label = isset($link['label']) && is_string($link['label']) ? sanitize_text_field($link['label']) : '';
+            $sanitized_links[] = array(
+                'label'    => $label,
+                'url'      => $url,
+                'external' => !empty($link['external']),
+            );
+        }
+        return $sanitized_links;
+    }
+
+    /**
+     * Whether a sanitized white-label state still carries branding content.
+     *
+     * Checks the white-label section AND the general-option branding keys:
+     * the REST SSO connect stores a reseller brand purely in general keys
+     * (plugin name, author, menu icon, OTTO name) with a whitelabel section
+     * that holds nothing but the flag, so ignoring them would let a save
+     * turn the presentation flag off under a site that still renders custom
+     * branding everywhere.
+     *
+     * The dashboard colour palette counts as branding content only when it
+     * differs from the shipped defaults: the palette card always submits a
+     * full set of colour inputs (a colour input cannot be blank), so counting
+     * any stored palette would make the flag impossible to clear through the
+     * settings UI at all.
+     *
+     * @param array $whitelabel Sanitized white-label section.
+     * @param array $general    Final general section (stored and/or submitted).
+     * @return bool
+     */
+    private static function whitelabel_has_branding_content(array $whitelabel, array $general = array())
+    {
+        foreach (array('company_name', 'domain', 'logo', 'logo_light', 'logo_dark') as $branding_key) {
+            if (self::value_is_nonempty_string($whitelabel[$branding_key] ?? null)) {
+                return true;
+            }
+        }
+        if (!empty($whitelabel['quick_links'])) {
+            return true;
+        }
+        if (self::palette_differs_from_defaults($whitelabel['color_palette'] ?? null)) {
+            return true;
+        }
+        if (class_exists('Metasync_Whitelabel_Preservation')) {
+            foreach (Metasync_Whitelabel_Preservation::general_whitelabel_keys() as $general_key) {
+                if (self::value_is_nonempty_string($general[$general_key] ?? null)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether a sanitized white-label state carries branding other than the
+     * hidden company identity. The settings UI intentionally exposes Plugin
+     * Name as the only branding-name control; a stale company_name must not
+     * prevent a clear-all save from ending the white-label presentation.
+     *
+     * @param array $whitelabel Sanitized white-label section.
+     * @param array $general    Final general section (stored and/or submitted).
+     * @return bool
+     */
+    private static function whitelabel_has_visible_branding_content(array $whitelabel, array $general = array())
+    {
+        unset($whitelabel['company_name']);
+
+        return self::whitelabel_has_branding_content($whitelabel, $general);
+    }
+
+    /**
+     * Whether a stored palette holds at least one value that differs from the
+     * shipped defaults (the values the Color Palette card pre-fills).
+     *
+     * Only keys that are present and non-empty are compared: a partial or
+     * empty palette (an import or custom client can submit one; the palette
+     * card itself always submits every value) simply means the missing
+     * variables render their defaults, which is not customization. The
+     * comparison is case-insensitive because a stored "#FFFFFF" and the
+     * default "#ffffff" render identically.
+     *
+     * @param mixed $palette
+     * @return bool
+     */
+    private static function palette_differs_from_defaults($palette)
+    {
+        if (!is_array($palette)) {
+            return false;
+        }
+        if (!class_exists('Metasync_Admin_Pages')) {
+            // Defensive only: real requests load the class via the plugin
+            // boot; keep the check loadable in isolated unit harnesses.
+            $pages_file = dirname(__FILE__) . '/class-metasync-admin-pages.php';
+            if (is_readable($pages_file)) {
+                require_once $pages_file;
+            }
+        }
+        if (!class_exists('Metasync_Admin_Pages')) {
+            // Without the default map, assume a stored palette is custom so
+            // the flag can never be dropped while theming is unknown.
+            return $palette !== array();
+        }
+        foreach (Metasync_Admin_Pages::default_color_palette() as $theme => $defaults) {
+            $stored = isset($palette[$theme]) && is_array($palette[$theme]) ? $palette[$theme] : array();
+            foreach ($defaults as $var_name => $default_value) {
+                $stored_value = $stored[$var_name] ?? '';
+                if (!is_string($stored_value) || $stored_value === '') {
+                    continue;
+                }
+                if (strtolower($stored_value) !== strtolower((string) $default_value)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -2314,6 +2498,7 @@ class Metasync_Settings_Registration
             }
         }
         $general_tab_submitted = ($active_tab === 'general');
+        $whitelabel_tab_submitted = ($active_tab === 'whitelabel');
         $compatibility_tab_submitted = ($active_tab === 'compatibility');
 
         // General Settings
@@ -2454,7 +2639,15 @@ class Metasync_Settings_Registration
             $new_input['localseo']['local_seo_hours_format'] = sanitize_text_field($input['localseo']['local_seo_hours_format']);
         }
         if (isset($input['localseo']['days'])) {
-            $new_input['localseo']['days'] = array_map('sanitize_text_field', (array) $input['localseo']['days']);
+            // Index-paired with times: never dedupe/combine, so repeated days
+            // (mid-day breaks) survive. Legacy 'Tuseday' typo is normalized.
+            $new_input['localseo']['days'] = array_map(
+                function ($day) {
+                    $day = sanitize_text_field($day);
+                    return $day === 'Tuseday' ? 'Tuesday' : $day;
+                },
+                (array) $input['localseo']['days']
+            );
         }
         if (isset($input['localseo']['times'])) {
             $new_input['localseo']['times'] = array_map('sanitize_text_field', (array) $input['localseo']['times']);
@@ -2519,6 +2712,20 @@ class Metasync_Settings_Registration
             // Drop the raw section: the sanitized copies above (including the
             // explicit checkbox booleans) are authoritative for the merge.
             unset($input['breadcrumbs']);
+        }
+
+        // Schema Markup page checkboxes. The Schema page pairs each checkbox
+        // with a hidden companion input (value '0'), so the key is always
+        // present when that page is saved and unchecking resolves to false.
+        // An absent key means the submitting form or partial writer (another
+        // tab, the AJAX save, MCP/wizard) does not manage the field, so the
+        // stored value is kept through merge_option_layers rather than reset.
+        // $input['schema'] is deliberately not unset: the schema text fields
+        // (website_name, website_url, org_*) rely on the raw merge layer.
+        foreach (array('website_searchbox', 'override_woocommerce_schema') as $schema_flag) {
+            if (isset($input['schema'][$schema_flag])) {
+                $new_input['schema'][$schema_flag] = filter_var($input['schema'][$schema_flag], FILTER_VALIDATE_BOOLEAN);
+            }
         }
 
         // Code Snippets Settings. These fields intentionally hold raw markup
@@ -2622,15 +2829,16 @@ class Metasync_Settings_Registration
 
             $general_input = $input['general'] ?? [];
             $plugin_name = isset($general_input['white_label_plugin_name']) ? trim((string) $general_input['white_label_plugin_name']) : '';
-            $logo_light = isset($input['whitelabel']['logo_light']) ? trim((string) $input['whitelabel']['logo_light']) : '';
-            $logo_dark = isset($input['whitelabel']['logo_dark']) ? trim((string) $input['whitelabel']['logo_dark']) : '';
+            $logo_light = isset($input['whitelabel']['logo_light']) && is_string($input['whitelabel']['logo_light']) ? trim($input['whitelabel']['logo_light']) : '';
+            $logo_dark = isset($input['whitelabel']['logo_dark']) && is_string($input['whitelabel']['logo_dark']) ? trim($input['whitelabel']['logo_dark']) : '';
             $author = isset($general_input['white_label_plugin_author']) ? trim((string) $general_input['white_label_plugin_author']) : '';
             $author_uri = isset($general_input['white_label_plugin_author_uri']) ? trim((string) $general_input['white_label_plugin_author_uri']) : '';
             $plugin_uri = isset($general_input['white_label_plugin_uri']) ? trim((string) $general_input['white_label_plugin_uri']) : '';
-            $domain = isset($input['whitelabel']['domain']) ? trim((string) $input['whitelabel']['domain']) : '';
-            $description = isset($general_input['white_label_plugin_description']) ? trim((string) $general_input['white_label_plugin_description']) : '';
+            $domain = isset($input['whitelabel']['domain']) && is_string($input['whitelabel']['domain']) ? trim($input['whitelabel']['domain']) : '';
+            $description = isset($general_input['white_label_plugin_description']) && is_string($general_input['white_label_plugin_description']) ? trim($general_input['white_label_plugin_description']) : '';
+            $company_name = isset($input['whitelabel']['company_name']) && is_string($input['whitelabel']['company_name']) ? trim($input['whitelabel']['company_name']) : '';
 
-            $has_core_field = (!empty($plugin_name) || (!empty($logo_light) && filter_var($logo_light, FILTER_VALIDATE_URL)) || (!empty($logo_dark) && filter_var($logo_dark, FILTER_VALIDATE_URL)) || !empty($author));
+            $has_core_field = (!empty($plugin_name) || (!empty($logo_light) && filter_var($logo_light, FILTER_VALIDATE_URL)) || (!empty($logo_dark) && filter_var($logo_dark, FILTER_VALIDATE_URL)) || !empty($author) || !empty($company_name));
             $has_optional_only = (!empty($author_uri) || !empty($plugin_uri) || (!empty($domain) && filter_var($domain, FILTER_VALIDATE_URL)) || !empty($description));
 
             if ($has_optional_only && !$has_core_field) {
@@ -2645,20 +2853,27 @@ class Metasync_Settings_Registration
             } else {
             $new_input['whitelabel'] = $existing_whitelabel;
 
-            if (isset($input['whitelabel']['logo'])) {
-                $logo_value = trim($input['whitelabel']['logo']);
-                
-                if (!empty($logo_value) && filter_var($logo_value, FILTER_VALIDATE_URL)) {
-                    $new_input['whitelabel']['logo'] = esc_url_raw($logo_value);
-                
+            // The settings form never submits the legacy `logo` key (the UI
+            // renders only logo_light/logo_dark), but an imported white-label
+            // package can leave a stale value there — and the logo_light and
+            // logo_dark readers fall back to it. Clearing the visible logo
+            // fields must therefore clear the legacy key too, or the previous
+            // branding survives an intentional clear. A submitted non-empty
+            // logo (legacy client or a future input) still wins. Restricted
+            // to a White Label tab submit (or an explicit submitted value):
+            // a programmatic writer passing a partial section without a logo
+            // key must not wipe the stored legacy logo.
+            $submitted_logo = isset($input['whitelabel']['logo']) && is_string($input['whitelabel']['logo']) ? trim($input['whitelabel']['logo']) : '';
+            if ($whitelabel_tab_submitted || $submitted_logo !== '') {
+                if ($submitted_logo !== '' && filter_var($submitted_logo, FILTER_VALIDATE_URL)) {
+                    $new_input['whitelabel']['logo'] = esc_url_raw($submitted_logo);
                 } else {
                     $new_input['whitelabel']['logo'] = '';
-                
                 }
             }
 
             if (isset($input['whitelabel']['logo_light'])) {
-                $logo_light_value = trim($input['whitelabel']['logo_light']);
+                $logo_light_value = is_string($input['whitelabel']['logo_light']) ? trim($input['whitelabel']['logo_light']) : '';
 
                 if (!empty($logo_light_value) && filter_var($logo_light_value, FILTER_VALIDATE_URL)) {
                     $new_input['whitelabel']['logo_light'] = esc_url_raw($logo_light_value);
@@ -2668,7 +2883,7 @@ class Metasync_Settings_Registration
             }
 
             if (isset($input['whitelabel']['logo_dark'])) {
-                $logo_dark_value = trim($input['whitelabel']['logo_dark']);
+                $logo_dark_value = is_string($input['whitelabel']['logo_dark']) ? trim($input['whitelabel']['logo_dark']) : '';
 
                 if (!empty($logo_dark_value) && filter_var($logo_dark_value, FILTER_VALIDATE_URL)) {
                     $new_input['whitelabel']['logo_dark'] = esc_url_raw($logo_dark_value);
@@ -2678,18 +2893,34 @@ class Metasync_Settings_Registration
             }
 
             if (isset($input['whitelabel']['domain'])) {
-                $domain_value = trim($input['whitelabel']['domain']);
-                
+                $domain_value = is_string($input['whitelabel']['domain']) ? trim($input['whitelabel']['domain']) : '';
+
                 if (!empty($domain_value) && filter_var($domain_value, FILTER_VALIDATE_URL)) {
                     $new_input['whitelabel']['domain'] = esc_url_raw($domain_value);
-                    
+
                 } else {
                     $old_domain = $existing_whitelabel['domain'] ?? '';
                     $new_input['whitelabel']['domain'] = '';
-                    
+
                     if (!empty($old_domain)) {
                         $new_input['_trigger_heartbeat_after_save'] = 'Domain cleared from: ' . $old_domain;
                     }
+                }
+            }
+
+            // The company name is branding content: an empty submit is an
+            // intentional clear and must persist as '' so the menu title and
+            // dashboard links fall back to the standard plugin name instead of
+            // keeping a previously imported name alive. String-aware so a
+            // crafted non-scalar payload cannot produce an "Array" value, and
+            // capped at the 100 characters the field documents.
+            if (isset($input['whitelabel']['company_name'])) {
+                $company_name_raw = $input['whitelabel']['company_name'];
+                if (is_string($company_name_raw)) {
+                    $company_name_clean = sanitize_text_field(trim($company_name_raw));
+                    $new_input['whitelabel']['company_name'] = function_exists('mb_substr') ? mb_substr($company_name_clean, 0, 100) : substr($company_name_clean, 0, 100);
+                } else {
+                    $new_input['whitelabel']['company_name'] = '';
                 }
             }
             
@@ -2817,20 +3048,8 @@ class Metasync_Settings_Registration
             }
 
             // Sanitize quick_links (up to 5 entries)
-            if (isset($input['whitelabel']['quick_links']) && is_array($input['whitelabel']['quick_links'])) {
-                $sanitized_links = [];
-                foreach (array_slice($input['whitelabel']['quick_links'], 0, 5) as $link) {
-                    $url = isset($link['url']) ? esc_url_raw(trim((string) $link['url'])) : '';
-                    if (empty($url)) {
-                        continue; // skip blank rows
-                    }
-                    $sanitized_links[] = [
-                        'label'    => sanitize_text_field($link['label'] ?? ''),
-                        'url'      => $url,
-                        'external' => !empty($link['external']),
-                    ];
-                }
-                $new_input['whitelabel']['quick_links'] = $sanitized_links;
+            if (isset($input['whitelabel']['quick_links'])) {
+                $new_input['whitelabel']['quick_links'] = self::sanitize_quick_links($input['whitelabel']['quick_links']);
             } else {
                 // Preserve existing links when not submitted
                 if (isset($existing_whitelabel['quick_links'])) {
@@ -3020,6 +3239,62 @@ class Metasync_Settings_Registration
             $result['whitelabel'] = $new_input['whitelabel'];
         }
 
+        // A White Label tab save owns the presentation flag. Clearing every
+        // branding field ends the white-label presentation (the menu falls
+        // back to the standard name, the bundled default logo returns,
+        // notices and connect flows treat the site as a normal install);
+        // saving a backend/import company name re-arms it so the compatibility
+        // path remains functional even though the settings UI does not expose
+        // that hidden carrier.
+        //
+        // Restrictions, all load-bearing:
+        //  - Only a real White Label submit may decide the flag. The sanitize
+        //    filter also runs on programmatic full-option writes (heartbeats,
+        //    connect flows, option timestamps) whose arrays merely pass the
+        //    stored section through, and those must not flip it. The tab
+        //    alone is not enough: $_GET['tab'] can carry 'whitelabel' on a
+        //    plain page view, so the posted form must carry the section too.
+        //  - defer_whitelabel_flag_decision() suppresses the decision for
+        //    the AJAX handler's intermediate writes (see that method): only
+        //    the write that actually carries the submitted section decides.
+        //  - The evaluation happens AFTER the layered merge, against the
+        //    final saved state, so an associative value the merge resurrects
+        //    from the stored option (a stored palette, kept general branding)
+        //    is counted exactly as it will be stored.
+        //  - The re-arm requires the SUBMITTED company name to differ from
+        //    the stored one: an untouched save on a stale flag-off-but-named
+        //    state must not silently turn the presentation on.
+        if (!self::$defer_whitelabel_flag_decision
+            && $whitelabel_tab_submitted
+            && isset($_POST['metasync_options']['whitelabel']) // phpcs:ignore WordPress.Security.NonceVerification.Missing -- sanitize callback, the caller already verified the nonce
+            && isset($result['whitelabel'])
+            && is_array($result['whitelabel'])) {
+            // Company Name remains a supported backend/import key, but is not
+            // exposed in the settings UI. If every visible branding control is
+            // clear, remove any stale hidden company identity as part of the
+            // same clear-all operation.
+            if (!is_array($_POST['metasync_options']['whitelabel'])
+                || (!array_key_exists('company_name', $_POST['metasync_options']['whitelabel'])
+                    && !self::whitelabel_has_visible_branding_content(
+                    $result['whitelabel'],
+                    isset($result['general']) && is_array($result['general']) ? $result['general'] : array()
+                ))) {
+                $result['whitelabel']['company_name'] = '';
+            }
+
+            if (isset($result['whitelabel']['is_whitelabel'])
+                && $result['whitelabel']['is_whitelabel'] === true
+                && !self::whitelabel_has_branding_content(
+                    $result['whitelabel'],
+                    isset($result['general']) && is_array($result['general']) ? $result['general'] : array()
+                )) {
+                $result['whitelabel']['is_whitelabel'] = false;
+            } elseif (self::value_is_nonempty_string($result['whitelabel']['company_name'] ?? null)
+                && $result['whitelabel']['company_name'] !== (string) ($stored_option['whitelabel']['company_name'] ?? '')) {
+                $result['whitelabel']['is_whitelabel'] = true;
+            }
+        }
+
         if ($whitelabel_validation_failed) {
             $result['whitelabel'] = Metasync::get_option()['whitelabel'] ?? [];
         }
@@ -3195,6 +3470,18 @@ class Metasync_Settings_Registration
         if (!isset($metasync_options['general']) || !is_array($metasync_options['general'])) {
             $metasync_options['general'] = array();
         }
+
+        // From here until the white-label section below is applied, every
+        // options write this handler performs (API-key save/revert, ping
+        // UUID update) re-enters sanitize() while $metasync_options still
+        // carries the STORED white-label section next to the SUBMITTED
+        // general keys. Deciding the presentation flag on those
+        // intermediate writes poisons the final result (a stale company
+        // name re-arms it; branding that is about to be saved disappears
+        // from the stored state first and drops it), so the decision is
+        // deferred until the write that actually carries the submitted
+        // section.
+        self::defer_whitelabel_flag_decision(true);
 
         $validation_errors = [];
 
@@ -3496,15 +3783,16 @@ class Metasync_Settings_Registration
             // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- preview-only read
             $wp = isset($_POST['metasync_options']['whitelabel']) && is_array($_POST['metasync_options']['whitelabel']) ? wp_unslash($_POST['metasync_options']['whitelabel']) : [];
             $plugin_name = isset($gp['white_label_plugin_name']) ? trim((string) $gp['white_label_plugin_name']) : '';
-            $logo_light = isset($wp['logo_light']) ? trim((string) $wp['logo_light']) : '';
-            $logo_dark = isset($wp['logo_dark']) ? trim((string) $wp['logo_dark']) : '';
+            $logo_light = isset($wp['logo_light']) && is_string($wp['logo_light']) ? trim($wp['logo_light']) : '';
+            $logo_dark = isset($wp['logo_dark']) && is_string($wp['logo_dark']) ? trim($wp['logo_dark']) : '';
             $author = isset($gp['white_label_plugin_author']) ? trim((string) $gp['white_label_plugin_author']) : '';
             $author_uri = isset($gp['white_label_plugin_author_uri']) ? trim((string) $gp['white_label_plugin_author_uri']) : '';
             $plugin_uri = isset($gp['white_label_plugin_uri']) ? trim((string) $gp['white_label_plugin_uri']) : '';
-            $domain = isset($wp['domain']) ? trim((string) $wp['domain']) : '';
-            $description = isset($gp['white_label_plugin_description']) ? trim((string) $gp['white_label_plugin_description']) : '';
+            $domain = isset($wp['domain']) && is_string($wp['domain']) ? trim($wp['domain']) : '';
+            $description = isset($gp['white_label_plugin_description']) && is_string($gp['white_label_plugin_description']) ? trim($gp['white_label_plugin_description']) : '';
+            $company_name = isset($wp['company_name']) && is_string($wp['company_name']) ? trim($wp['company_name']) : '';
 
-            $has_core_field = (!empty($plugin_name) || (!empty($logo_light) && filter_var($logo_light, FILTER_VALIDATE_URL)) || (!empty($logo_dark) && filter_var($logo_dark, FILTER_VALIDATE_URL)) || !empty($author));
+            $has_core_field = (!empty($plugin_name) || (!empty($logo_light) && filter_var($logo_light, FILTER_VALIDATE_URL)) || (!empty($logo_dark) && filter_var($logo_dark, FILTER_VALIDATE_URL)) || !empty($author) || !empty($company_name));
             $has_optional_only = (!empty($author_uri) || !empty($plugin_uri) || (!empty($domain) && filter_var($domain, FILTER_VALIDATE_URL)) || !empty($description));
 
             if ($has_optional_only && !$has_core_field) {
@@ -3731,24 +4019,37 @@ class Metasync_Settings_Registration
             }
         }
 
+        // The submitted white-label section is applied from here on; the
+        // flag decision resumes with the write that carries it.
+        self::defer_whitelabel_flag_decision(false);
+
         if (isset($_POST['metasync_options']['whitelabel'])) {
 
             // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- every stored key below is validated/sanitised (FILTER_VALIDATE_URL + esc_url_raw for logos, sanitize_* for text).
             $whitelabel_data = wp_unslash($_POST['metasync_options']['whitelabel']);
             $existing_whitelabel = $metasync_options['whitelabel'] ?? [];
 
-            if (isset($whitelabel_data['logo'])) {
-                $logo_value = trim($whitelabel_data['logo']);
-
-                if (!empty($logo_value) && filter_var($logo_value, FILTER_VALIDATE_URL)) {
-                    $metasync_options['whitelabel']['logo'] = esc_url_raw($logo_value);
+            // The settings form never submits the legacy `logo` key (the UI
+            // renders only logo_light/logo_dark), but an imported white-label
+            // package can leave a stale value there — and the logo_light and
+            // logo_dark readers fall back to it. Clearing the visible logo
+            // fields must therefore clear the legacy key too, or the previous
+            // branding survives an intentional clear. A submitted non-empty
+            // logo (legacy client or a future input) still wins. Restricted
+            // to a White Label tab submit (or an explicit submitted value):
+            // a request from another client posting a single whitelabel key
+            // must not wipe the stored legacy logo.
+            $submitted_logo = isset($whitelabel_data['logo']) && is_string($whitelabel_data['logo']) ? trim($whitelabel_data['logo']) : '';
+            if ($whitelabel_tab_submitted || $submitted_logo !== '') {
+                if ($submitted_logo !== '' && filter_var($submitted_logo, FILTER_VALIDATE_URL)) {
+                    $metasync_options['whitelabel']['logo'] = esc_url_raw($submitted_logo);
                 } else {
                     $metasync_options['whitelabel']['logo'] = '';
                 }
             }
 
             if (isset($whitelabel_data['logo_light'])) {
-                $logo_light_value = trim($whitelabel_data['logo_light']);
+                $logo_light_value = is_string($whitelabel_data['logo_light']) ? trim($whitelabel_data['logo_light']) : '';
 
                 if (!empty($logo_light_value) && filter_var($logo_light_value, FILTER_VALIDATE_URL)) {
                     $metasync_options['whitelabel']['logo_light'] = esc_url_raw($logo_light_value);
@@ -3758,7 +4059,7 @@ class Metasync_Settings_Registration
             }
 
             if (isset($whitelabel_data['logo_dark'])) {
-                $logo_dark_value = trim($whitelabel_data['logo_dark']);
+                $logo_dark_value = is_string($whitelabel_data['logo_dark']) ? trim($whitelabel_data['logo_dark']) : '';
 
                 if (!empty($logo_dark_value) && filter_var($logo_dark_value, FILTER_VALIDATE_URL)) {
                     $metasync_options['whitelabel']['logo_dark'] = esc_url_raw($logo_dark_value);
@@ -3768,11 +4069,28 @@ class Metasync_Settings_Registration
             }
 
             if (isset($whitelabel_data['domain'])) {
-                $domain_value = trim($whitelabel_data['domain']);
+                $domain_value = is_string($whitelabel_data['domain']) ? trim($whitelabel_data['domain']) : '';
                 if (!empty($domain_value) && filter_var($domain_value, FILTER_VALIDATE_URL)) {
                     $metasync_options['whitelabel']['domain'] = esc_url_raw($domain_value);
                 } else {
                     $metasync_options['whitelabel']['domain'] = '';
+                }
+            }
+
+            // The company name is branding content: an empty submit is an
+            // intentional clear and must persist as '' so the menu title and
+            // dashboard links fall back to the standard plugin name instead of
+            // keeping a previously imported name alive. String-aware so a
+            // crafted non-scalar payload cannot produce an "Array" value, and
+            // capped at the 100 characters the field documents. Like the
+            // legacy-logo clear, only a White Label tab submit may set it.
+            if ($whitelabel_tab_submitted && isset($whitelabel_data['company_name'])) {
+                $company_name_raw = $whitelabel_data['company_name'];
+                if (is_string($company_name_raw)) {
+                    $company_name_clean = sanitize_text_field(trim($company_name_raw));
+                    $metasync_options['whitelabel']['company_name'] = function_exists('mb_substr') ? mb_substr($company_name_clean, 0, 100) : substr($company_name_clean, 0, 100);
+                } else {
+                    $metasync_options['whitelabel']['company_name'] = '';
                 }
             }
 
@@ -3898,6 +4216,18 @@ class Metasync_Settings_Registration
                 $metasync_options['whitelabel']['hide_settings'] = 0;
             }
 
+            // Sanitize quick_links (up to 5 entries). Cleared rows must
+            // persist through the normal JavaScript save exactly like a
+            // no-JS submit, and their absence must not block the flag
+            // decision with stale links.
+            if (isset($whitelabel_data['quick_links'])) {
+                $metasync_options['whitelabel']['quick_links'] = self::sanitize_quick_links($whitelabel_data['quick_links']);
+            } else {
+                if (isset($existing_whitelabel['quick_links'])) {
+                    $metasync_options['whitelabel']['quick_links'] = $existing_whitelabel['quick_links'];
+                }
+            }
+
             // Sanitize color palette
             if (isset($whitelabel_data['color_palette']) && is_array($whitelabel_data['color_palette'])) {
                 $allowed_vars = array(
@@ -3927,6 +4257,42 @@ class Metasync_Settings_Registration
             } else {
                 if (isset($existing_whitelabel['color_palette'])) {
                     $metasync_options['whitelabel']['color_palette'] = $existing_whitelabel['color_palette'];
+                }
+            }
+
+            // A White Label tab save owns the presentation flag (see the
+            // matching block in sanitize(): clear-everything turns it off,
+            // saving a company name turns it on, anything else leaves the
+            // flag as stored). Gated to the White Label tab for the same
+            // reason: only a real form submit may decide the flag. The
+            // assembled $metasync_options is the final state of this write,
+            // so general-section branding counts exactly as stored here.
+            // Like sanitize(), the re-arm requires the submitted company
+            // name to differ from the stored one.
+            // Company Name remains a supported backend/import key, but is not
+            // exposed in the settings UI. If every visible branding control is
+            // clear, remove any stale hidden company identity as part of the
+            // same clear-all operation.
+            if ($whitelabel_tab_submitted
+                && !array_key_exists('company_name', $whitelabel_data)
+                && !self::whitelabel_has_visible_branding_content(
+                    $metasync_options['whitelabel'],
+                    $metasync_options['general']
+                )) {
+                $metasync_options['whitelabel']['company_name'] = '';
+            }
+
+            if ($whitelabel_tab_submitted) {
+                if (isset($metasync_options['whitelabel']['is_whitelabel'])
+                    && $metasync_options['whitelabel']['is_whitelabel'] === true
+                    && !self::whitelabel_has_branding_content(
+                        $metasync_options['whitelabel'],
+                        $metasync_options['general']
+                    )) {
+                    $metasync_options['whitelabel']['is_whitelabel'] = false;
+                } elseif (self::value_is_nonempty_string($metasync_options['whitelabel']['company_name'] ?? null)
+                    && $metasync_options['whitelabel']['company_name'] !== (string) ($existing_whitelabel['company_name'] ?? '')) {
+                    $metasync_options['whitelabel']['is_whitelabel'] = true;
                 }
             }
 

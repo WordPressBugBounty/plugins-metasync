@@ -170,18 +170,23 @@
 	 */
 	function collectWhitelabelFields() {
 		var whitelabelFields = [];
-		
-		// Text/URL fields
-		var logoField = $('input[name="metasync_options[whitelabel][logo]"]');
-		var domainField = $('input[name="metasync_options[whitelabel][domain]"]');
+
+		// Text/URL fields are serialized even when blank so an intentional
+		// clear reaches the server; omitting a blank field would leave the
+		// stored branding value untouched.
+		var textFieldNames = ['logo', 'logo_light', 'logo_dark', 'domain'];
+
+		textFieldNames.forEach(function (fieldName) {
+			var field = $('input[name="metasync_options[whitelabel][' + fieldName + ']"]');
+			if (field.length > 0) {
+				whitelabelFields.push('metasync_options[whitelabel][' + fieldName + ']=' + encodeURIComponent(String(field.val() || '')));
+			}
+		});
+
+		// The settings password is deliberately different: the field is never
+		// prefilled (only a one-way hash exists at rest), so an empty value
+		// means "keep the current password" and must NOT be serialized.
 		var passwordField = $('input[name="metasync_options[whitelabel][settings_password]"]');
-		
-		if (logoField.length > 0 && logoField.val()) {
-			whitelabelFields.push('metasync_options[whitelabel][logo]=' + encodeURIComponent(logoField.val()));
-		}
-		if (domainField.length > 0 && domainField.val()) {
-			whitelabelFields.push('metasync_options[whitelabel][domain]=' + encodeURIComponent(domainField.val()));
-		}
 		if (passwordField.length > 0 && passwordField.val()) {
 			whitelabelFields.push('metasync_options[whitelabel][settings_password]=' + encodeURIComponent(passwordField.val()));
 		}
@@ -1807,14 +1812,14 @@
 				'<li>' +
 				'<select name="metasync_options[localseo][days][]">' +
 				'<option value="Monday">Monday</option>' +
-				'<option value="Tuseday">Tuseday</option>' +
+				'<option value="Tuesday">Tuesday</option>' +
 				'<option value="Wednesday">Wednesday</option>' +
 				'<option value="Thursday">Thursday</option>' +
 				'<option value="Friday">Friday</option>' +
 				'<option value="Saturday">Saturday</option>' +
 				'<option value="Sunday">Sunday</option>' +
 				'</select>' +
-				'<input type="text" name="metasync_options[localseo][times][]">' +
+				'<input type="text" name="metasync_options[localseo][times][]" placeholder="09:00-17:00">' +
 				'<button id="timeDelete">Delete</button>' +
 				'</li>');
 			return;

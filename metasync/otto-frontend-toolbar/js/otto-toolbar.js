@@ -187,6 +187,17 @@
 					window.metasyncOttoToolbar.renderComparisonData(response);
 				},
 				error: function(xhr, status, error) {
+					// "No data" answers, not failures: the URL-details endpoint signals
+					// that OTTO holds nothing for this URL via 404 (not crawled yet),
+					// 204, or an empty JSON body. jQuery normally delivers a 204
+					// through the success handler ("nocontent"), so the 204 check here
+					// is defensive; the empty-body parsererror arm is the live path.
+					// 401/403 and everything else stay on the error state below.
+					if (xhr.status === 204 || xhr.status === 404 || (status === 'parsererror' && !xhr.responseText)) {
+						window.metasyncOttoToolbar.renderComparisonData(null);
+						return;
+					}
+
 					console.error('OTTO Debug API Error:', error);
 					let ottoName = metasyncOttoDebug.ottoName || 'OTTO';
 					$content.html(
@@ -313,11 +324,32 @@
 	},
 
 		/**
+		 * Render the tray's "no suggestions" empty state
+		 */
+	renderNoSuggestions: function($content) {
+		let ottoName = metasyncOttoDebug.ottoName || 'OTTO';
+		$content.html(
+			'<div class="otto-debug-empty">' +
+			'<strong>No suggestions available</strong>' +
+			'<p>' + this.escapeHtml(ottoName) + ' has no comparison data for this page yet.</p>' +
+			'</div>'
+		);
+	},
+
+		/**
 		 * Render comparison data in the tray
 		 */
 	renderComparisonData: function(data) {
 		let $content = $('#otto-debug-tray-content');
-		
+
+		// A successful URL-details response can be JSON null or an empty object
+		// when OTTO has no suggestions for the page. Treat that as a completed
+		// request so the tray does not remain on its loading state.
+		if (!data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).length === 0) {
+			this.renderNoSuggestions($content);
+			return;
+		}
+
 		// Parse header_replacements array
 		let titleData = null;
 		let descriptionData = null;
@@ -510,8 +542,16 @@
 		}
 		
 		html += '</tbody></table>';
-			
-			$content.html(html);
+
+		// A payload that passed the shape guard but produced no renderable rows
+		// (skeleton wrapper objects with empty collections) is still "no
+		// suggestions" — never render a header-only table.
+		if (html.indexOf('<tr>', html.indexOf('<tbody>')) === -1) {
+			this.renderNoSuggestions($content);
+			return;
+		}
+
+		$content.html(html);
 		},
 
 	/**

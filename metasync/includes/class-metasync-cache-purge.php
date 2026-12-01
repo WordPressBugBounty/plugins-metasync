@@ -422,7 +422,25 @@ class Metasync_Cache_Purge
                 if (!$hb_purged && class_exists('Hummingbird\\WP_Hummingbird')) {
                     $modules = \Hummingbird\WP_Hummingbird::get_instance()->core->modules;
                     if (isset($modules['page_cache']) && method_exists($modules['page_cache'], 'clear_cache')) {
-                        $modules['page_cache']->clear_cache();
+                        # No post owns this URL (the home page, term/author/CPT
+                        # archives, old slugs). clear_cache() without a directory
+                        # wipes the WHOLE page cache, and Hummingbird keys its
+                        # cache folders by host + full path (subdirectory prefix
+                        # included), so the purge is scoped to this URL's own
+                        # folder. A query-string URL ("/?page_id=N") is not
+                        # cached by Hummingbird unless cache_with_get_params is
+                        # on, and its path is the home folder, so — like the
+                        # WP Rocket branch above — nothing is purged rather
+                        # than the home folder.
+                        $path = (string) wp_parse_url($url, PHP_URL_PATH);
+                        $path = '/' . ltrim(trailingslashit($path), '/');
+                        # Hummingbird's purge concatenates the directory onto its
+                        # cache base path with no containment check, so a literal
+                        # ../ segment must never be forwarded (authenticated
+                        # callers only, but the guard is one line).
+                        if (!wp_parse_url($url, PHP_URL_QUERY) && strpos($path, '..') === false) {
+                            $modules['page_cache']->clear_cache($path, '/' === $path);
+                        }
                         $success = true;
                     }
                 }

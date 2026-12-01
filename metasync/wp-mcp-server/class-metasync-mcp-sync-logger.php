@@ -17,6 +17,39 @@ if (!defined('ABSPATH')) {
 class Metasync_MCP_Sync_Logger {
 
     /**
+     * Post meta key holding a post's schema markup configuration.
+     *
+     * Shared with the schema MCP tools (class-mcp-tool-schema-markup.php) so
+     * the before-state capture and the rollback below can never drift from
+     * the key the tools actually read and write.
+     */
+    const SCHEMA_MARKUP_META_KEY = 'metasync_schema_markup';
+
+    /**
+     * Request param => term meta key map for wordpress_update_term_meta.
+     *
+     * Mirrors the writes in class-mcp-tool-taxonomy-meta.php so the captured
+     * before-state covers exactly the meta rows the tool may change.
+     *
+     * @var array<string, string>
+     */
+    private const TERM_META_KEY_MAP = [
+        'meta_title'          => '_metasync_metatitle',
+        'meta_description'    => '_metasync_metadesc',
+        'focus_keyword'       => '_metasync_focus_keyword',
+        'robots_index'        => '_metasync_robots_index',
+        'canonical_url'       => '_metasync_canonical_url',
+        'og_enabled'          => '_metasync_og_enabled',
+        'og_title'            => '_metasync_og_title',
+        'og_description'      => '_metasync_og_description',
+        'og_image'            => '_metasync_og_image',
+        'twitter_card'        => '_metasync_twitter_card',
+        'twitter_title'       => '_metasync_twitter_title',
+        'twitter_description' => '_metasync_twitter_description',
+        'twitter_image'       => '_metasync_twitter_image',
+    ];
+
+    /**
      * Determine whether a tool execution is a write operation.
      *
      * The authoritative source is the MCP tool access classification: every
@@ -150,7 +183,7 @@ class Metasync_MCP_Sync_Logger {
             }
 
             $sync_db->add([
-                'title'        => $this->build_log_title($tool_name, $params),
+                'title'        => $this->build_log_title($tool_name, $params, $before_state),
                 'source'       => self::current_source(),
                 'status'       => 'published',
                 'content_type' => $tool_name,
@@ -185,13 +218,15 @@ class Metasync_MCP_Sync_Logger {
             }
         }
 
-        // Schema markup
-        if (in_array($tool_name, ['wordpress_update_schema_markup', 'wordpress_add_schema_type'], true)) {
+        // Schema markup (wordpress_set_schema_content writes the same meta
+        // key as the two update tools, so it shares the branch).
+        if (in_array($tool_name, ['wordpress_update_schema_markup', 'wordpress_add_schema_type', 'wordpress_set_schema_content'], true)) {
             $post_id = isset($params['post_id']) ? intval($params['post_id']) : 0;
             if ($post_id) {
                 return [
                     'post_id' => $post_id,
-                    'schema'  => get_post_meta($post_id, '_metasync_schema_markup', true),
+                    'schema'  => get_post_meta($post_id, self::SCHEMA_MARKUP_META_KEY, true),
+                    'exists'  => metadata_exists('post', $post_id, self::SCHEMA_MARKUP_META_KEY),
                 ];
             }
         }
@@ -210,13 +245,20 @@ class Metasync_MCP_Sync_Logger {
             }
         }
 
-        // Category / tag update or delete
+        // Category / tag update or delete. These tools take category_id /
+        // tag_id (class-mcp-tool-taxonomies.php); keep id as a fallback.
         if (in_array($tool_name, [
             'wordpress_update_category', 'wordpress_delete_category',
             'wordpress_update_tag',      'wordpress_delete_tag',
         ], true)) {
-            $term_id  = isset($params['id']) ? intval($params['id']) : 0;
             $taxonomy = strpos($tool_name, 'category') !== false ? 'category' : 'post_tag';
+            $id_key   = ($taxonomy === 'category') ? 'category_id' : 'tag_id';
+            $term_id  = 0;
+            if (isset($params[$id_key])) {
+                $term_id = intval($params[$id_key]);
+            } elseif (isset($params['id'])) {
+                $term_id = intval($params['id']);
+            }
             if ($term_id) {
                 $term = get_term($term_id, $taxonomy);
                 if ($term && !is_wp_error($term)) {
@@ -226,6 +268,29 @@ class Metasync_MCP_Sync_Logger {
                         'name'        => $term->name,
                         'slug'        => $term->slug,
                         'description' => $term->description,
+                    ];
+                }
+            }
+        }
+
+        // Term meta (per-field update on a taxonomy term)
+        if ($tool_name === 'wordpress_update_term_meta') {
+            $term_id = isset($params['term_id']) ? intval($params['term_id']) : 0;
+            if ($term_id) {
+                $meta_before = [];
+                foreach (self::TERM_META_KEY_MAP as $param_key => $meta_key) {
+                    if (isset($params[$param_key])) {
+                        $meta_before[$param_key] = [
+                            'meta_key' => $meta_key,
+                            'value'    => get_term_meta($term_id, $meta_key, true),
+                            'exists'   => metadata_exists('term', $term_id, $meta_key),
+                        ];
+                    }
+                }
+                if (!empty($meta_before)) {
+                    return [
+                        'term_id' => $term_id,
+                        'meta'    => $meta_before,
                     ];
                 }
             }
@@ -242,9 +307,10 @@ class Metasync_MCP_Sync_Logger {
      *
      * @param string $tool_name
      * @param array  $params
+     * @param array|null $before_state Captured before-state, when the tool has one.
      * @return string
      */
-    private function build_log_title($tool_name, $params) {
+    private function build_log_title($tool_name, $params, $before_state = null) {
         $post_id  = isset($params['post_id']) ? intval($params['post_id']) : null;
         $post_title = $post_id ? get_the_title($post_id) : null;
 
@@ -298,16 +364,12 @@ class Metasync_MCP_Sync_Logger {
         }
 
         if ($tool_name === 'wordpress_update_tag') {
-            $id = isset($params['id']) ? intval($params['id']) : 0;
-            $term = $id ? get_term($id, 'post_tag') : null;
-            $tag_name = ($term && !is_wp_error($term)) ? $term->name : 'Tag';
+            $tag_name = $this->term_name_from_context($before_state, $params, 'tag_id', 'post_tag');
             return 'Updated tag: ' . $tag_name;
         }
 
         if ($tool_name === 'wordpress_delete_tag') {
-            $id = isset($params['id']) ? intval($params['id']) : 0;
-            $term = $id ? get_term($id, 'post_tag') : null;
-            $tag_name = ($term && !is_wp_error($term)) ? $term->name : 'Tag';
+            $tag_name = $this->term_name_from_context($before_state, $params, 'tag_id', 'post_tag');
             return 'Deleted tag: ' . $tag_name;
         }
 
@@ -325,16 +387,12 @@ class Metasync_MCP_Sync_Logger {
         }
 
         if ($tool_name === 'wordpress_update_category') {
-            $id = isset($params['id']) ? intval($params['id']) : 0;
-            $term = $id ? get_term($id, 'category') : null;
-            $cat_name = ($term && !is_wp_error($term)) ? $term->name : 'Category';
+            $cat_name = $this->term_name_from_context($before_state, $params, 'category_id', 'category');
             return 'Updated category: ' . $cat_name;
         }
 
         if ($tool_name === 'wordpress_delete_category') {
-            $id = isset($params['id']) ? intval($params['id']) : 0;
-            $term = $id ? get_term($id, 'category') : null;
-            $cat_name = ($term && !is_wp_error($term)) ? $term->name : 'Category';
+            $cat_name = $this->term_name_from_context($before_state, $params, 'category_id', 'category');
             return 'Deleted category: ' . $cat_name;
         }
 
@@ -354,6 +412,40 @@ class Metasync_MCP_Sync_Logger {
             return $action . ': ' . sanitize_text_field($params['name']);
         }
         return $action . ' via MCP';
+    }
+
+    /**
+     * Resolve the term name shown in a log title.
+     *
+     * The title is built after the tool ran, so a fresh term lookup shows the
+     * NEW name after an update, or nothing after a delete. The captured
+     * before-state name is authoritative when present; the lookup by the
+     * tool's id param (category_id / tag_id) is only a fallback.
+     *
+     * @param array|null $before_state
+     * @param array      $params
+     * @param string     $id_key
+     * @param string     $taxonomy
+     * @return string
+     */
+    private function term_name_from_context($before_state, $params, $id_key, $taxonomy) {
+        $fallback = ($taxonomy === 'post_tag') ? 'Tag' : 'Category';
+        if (is_array($before_state) && isset($before_state['name']) && $before_state['name'] !== '') {
+            return $before_state['name'];
+        }
+        $term_id = 0;
+        if (isset($params[$id_key])) {
+            $term_id = intval($params[$id_key]);
+        } elseif (isset($params['id'])) {
+            $term_id = intval($params['id']);
+        }
+        if ($term_id) {
+            $term = get_term($term_id, $taxonomy);
+            if ($term && !is_wp_error($term)) {
+                return $term->name;
+            }
+        }
+        return $fallback;
     }
 
     /**
@@ -457,10 +549,18 @@ class Metasync_MCP_Sync_Logger {
             }
         }
 
-        // Restore schema markup
-        if (in_array($tool_name, ['wordpress_update_schema_markup', 'wordpress_add_schema_type'], true)) {
-            if (isset($before['post_id'])) {
-                update_post_meta($before['post_id'], '_metasync_schema_markup', $before['schema']);
+        // Restore schema markup. The 'exists' flag distinguishes "had no
+        // schema" (delete the row) from "had this schema" (restore it).
+        // Rows logged before that flag existed carry a provably unreliable
+        // before-state (always the wrong meta key's empty string), so they
+        // roll back nowhere.
+        if (in_array($tool_name, ['wordpress_update_schema_markup', 'wordpress_add_schema_type', 'wordpress_set_schema_content'], true)) {
+            if (isset($before['post_id']) && array_key_exists('exists', $before)) {
+                if (empty($before['exists'])) {
+                    delete_post_meta($before['post_id'], self::SCHEMA_MARKUP_META_KEY);
+                } else {
+                    update_post_meta($before['post_id'], self::SCHEMA_MARKUP_META_KEY, wp_slash($before['schema']));
+                }
                 return true;
             }
         }
@@ -475,13 +575,34 @@ class Metasync_MCP_Sync_Logger {
 
         // Restore a term (category or tag) that was updated
         if (in_array($tool_name, ['wordpress_update_category', 'wordpress_update_tag'], true)) {
-            if (isset($before['term_id'], $before['taxonomy'])) {
+            if (isset($before['term_id'], $before['taxonomy'], $before['name'], $before['slug'], $before['description'])) {
                 wp_update_term($before['term_id'], $before['taxonomy'], [
                     'name'        => $before['name'],
                     'slug'        => $before['slug'],
                     'description' => $before['description'],
                 ]);
                 return true;
+            }
+        }
+
+        // Restore term meta written by wordpress_update_term_meta
+        if ($tool_name === 'wordpress_update_term_meta') {
+            if (isset($before['term_id'], $before['meta']) && is_array($before['meta'])) {
+                $restored = false;
+                foreach ($before['meta'] as $entry) {
+                    if (!is_array($entry) || !isset($entry['meta_key']) || !array_key_exists('exists', $entry)) {
+                        continue;
+                    }
+                    if (empty($entry['exists'])) {
+                        delete_term_meta($before['term_id'], $entry['meta_key']);
+                    } else {
+                        update_term_meta($before['term_id'], $entry['meta_key'], $entry['value']);
+                    }
+                    $restored = true;
+                }
+                if ($restored) {
+                    return true;
+                }
             }
         }
 

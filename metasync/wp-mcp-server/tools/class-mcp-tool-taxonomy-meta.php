@@ -674,7 +674,7 @@ class MCP_Tool_List_Terms_With_Meta extends MCP_Tool_Base {
         // skips or duplicates tied terms.
         $needs_tiebreaker = $orderby !== 'id';
         if ($needs_tiebreaker) {
-            add_filter('get_terms_orderby', ['MCP_Tool_List_Terms_With_Meta', 'append_term_id_tiebreaker']);
+            add_filter('get_terms_orderby', ['MCP_Tool_List_Terms_With_Meta', 'append_term_id_tiebreaker'], 10, 2);
         }
         $terms = get_terms([
             'taxonomy' => $taxonomy,
@@ -768,12 +768,16 @@ class MCP_Tool_List_Terms_With_Meta extends MCP_Tool_Base {
      * so LIMIT/OFFSET paging is deterministic when the primary sort key ties.
      *
      * @param string $orderby SQL ORDER BY column expression from WP_Term_Query.
+     * @param array  $args Normalized WP_Term_Query arguments.
      * @return string ORDER BY expression with the term_id tiebreaker appended.
      */
-    public static function append_term_id_tiebreaker($orderby) {
+    public static function append_term_id_tiebreaker($orderby, $args) {
         if ($orderby === '' || strpos($orderby, 't.term_id') !== false) {
             return $orderby;
         }
-        return $orderby . ', t.term_id';
+        $order = strtoupper($args['order'] ?? 'ASC') === 'DESC' ? 'DESC' : 'ASC';
+        // Core appends the direction only after the entire expression. Give
+        // the primary column its own direction; core's suffix sorts term_id.
+        return $orderby . ' ' . $order . ', t.term_id';
     }
 }

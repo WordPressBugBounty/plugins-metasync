@@ -25,13 +25,19 @@ class Metasync_Robots_Txt
     /**
      * What the most recent write_robots_file() call did.
      *
-     * @var array{written: bool, unchanged: bool, backup_attempted: bool, backup_created: bool}
+     * 'mode' reports where the content ended up: 'physical' for the real
+     * file (including the unchanged short-circuit, which requires a readable
+     * physical file), 'virtual' for option storage, null when nothing was
+     * written (error paths).
+     *
+     * @var array{written: bool, unchanged: bool, backup_attempted: bool, backup_created: bool, mode: string|null}
      */
     private $last_write_outcome = array(
         'written'          => false,
         'unchanged'        => false,
         'backup_attempted' => false,
         'backup_created'   => false,
+        'mode'             => null,
     );
 
     /**
@@ -300,9 +306,11 @@ class Metasync_Robots_Txt
      * 'unchanged' means the content already matched the physical file, so nothing
      * was written. 'backup_attempted' means there was previous content to back up;
      * 'backup_created' is true only when a new backup row was actually inserted
-     * (false when the previous content was already the newest backup).
+     * (false when the previous content was already the newest backup). 'mode' is
+     * 'physical' or 'virtual' for a successful write (and 'physical' for the
+     * unchanged short-circuit), null when the write failed.
      *
-     * @return array{written: bool, unchanged: bool, backup_attempted: bool, backup_created: bool}
+     * @return array{written: bool, unchanged: bool, backup_attempted: bool, backup_created: bool, mode: string|null}
      */
     public function get_last_write_outcome()
     {
@@ -322,6 +330,7 @@ class Metasync_Robots_Txt
             'unchanged'        => false,
             'backup_attempted' => false,
             'backup_created'   => false,
+            'mode'             => null,
         );
 
         // Read current content before saving
@@ -342,15 +351,15 @@ class Metasync_Robots_Txt
                 $this->database->clear_virtual_content();
             }
             $this->last_write_outcome['unchanged'] = true;
+            $this->last_write_outcome['mode'] = 'physical';
             return true;
         }
 
-        // Create backup before saving
-        if (!is_wp_error($current_content) && !empty(trim($current_content))) {
-            $this->last_write_outcome['backup_attempted'] = true;
-            $this->database->create_backup($current_content);
-            $this->last_write_outcome['backup_created'] = $this->database->last_backup_was_inserted();
-        }
+        // The pre-write content a successful write will have replaced. Held
+        // back until the write succeeds so a failed write leaves the backup
+        // history untouched — the error is the outcome, not a phantom row
+        // that suggests the save worked.
+        $backup_content = (!is_wp_error($current_content) && !empty(trim($current_content))) ? $current_content : null;
 
         // Try WP_Filesystem first
         if (function_exists('WP_Filesystem')) {
@@ -368,7 +377,9 @@ class Metasync_Robots_Txt
                 if ($result) {
                     // Clear virtual mode if file was successfully written
                     $this->database->clear_virtual_content();
+                    $this->record_backup($backup_content);
                     $this->last_write_outcome['written'] = true;
+                    $this->last_write_outcome['mode'] = 'physical';
                     return true;
                 }
             }
@@ -384,20 +395,57 @@ class Metasync_Robots_Txt
             @chmod($this->robots_file_path, 0644); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- direct POSIX permission change; WP_Filesystem would prompt for FTP credentials on non-direct hosts
             // Clear virtual mode if file was successfully written
             $this->database->clear_virtual_content();
+            $this->record_backup($backup_content);
             $this->last_write_outcome['written'] = true;
+            $this->last_write_outcome['mode'] = 'physical';
             return true;
         }
 
-        // File write failed - fallback to virtual file storage
+        // Both write attempts failed. When a physical robots.txt exists it is
+        // what the web server serves — the request never reaches WordPress,
+        // so virtual content is never used while the file exists. Falling
+        // back to virtual storage here would report success while crawlers
+        // keep getting the old file, and the stale virtual copy would go live
+        // if the physical file were ever removed. Virtual fallback is only
+        // for hosts where no physical file exists at all.
+        if (file_exists($this->robots_file_path)) {
+            return new WP_Error('robots_read_only', esc_html__('robots.txt exists but is not writable. Change its permissions or edit it on the server.', 'metasync'));
+        }
+
+        // No physical file and the root cannot produce one - fallback to
+        // virtual file storage.
         $virtual_stored = $this->database->store_virtual_content($content);
         if ($virtual_stored) {
             $this->database->set_virtual_mode(true);
+            $this->record_backup($backup_content);
             // Return success but indicate it's virtual
             $this->last_write_outcome['written'] = true;
+            $this->last_write_outcome['mode'] = 'virtual';
             return true;
         }
 
         return new WP_Error('write_error', esc_html__('Could not write to robots.txt file. Please check file permissions.', 'metasync'));
+    }
+
+    /**
+     * Record a backup row for the content a successful write just replaced.
+     *
+     * Called only after a write (physical or virtual) has succeeded, so a
+     * failed write cannot leave a backup row behind implying it worked.
+     *
+     * @param string|null $backup_content Previous content, or null when there
+     *                                     was nothing worth backing up.
+     * @return void
+     */
+    private function record_backup($backup_content)
+    {
+        if (null === $backup_content || '' === trim($backup_content)) {
+            return;
+        }
+
+        $this->last_write_outcome['backup_attempted'] = true;
+        $this->database->create_backup($backup_content);
+        $this->last_write_outcome['backup_created'] = $this->database->last_backup_was_inserted();
     }
 
     /**

@@ -13,6 +13,7 @@ if (!defined('ABSPATH')) {
 }
 
 require_once plugin_dir_path(dirname(__FILE__)) . 'class-mcp-tool-base.php';
+require_once plugin_dir_path(dirname(__FILE__)) . 'class-metasync-mcp-sync-logger.php';
 
 /**
  * Get Schema Markup Tool
@@ -52,7 +53,7 @@ class MCP_Tool_Get_Schema_Markup extends MCP_Tool_Base {
         $post = $this->verify_post_exists($post_id);
 
         // Get schema data
-        $schema_data = get_post_meta($post_id, 'metasync_schema_markup', true);
+        $schema_data = get_post_meta($post_id, Metasync_MCP_Sync_Logger::SCHEMA_MARKUP_META_KEY, true);
         $validation_errors = get_post_meta($post_id, '_metasync_schema_validation_errors', true);
 
         $result = [
@@ -140,7 +141,7 @@ class MCP_Tool_Update_Schema_Markup extends MCP_Tool_Base {
         $this->check_post_permission($post_id);
 
         // Preserve OTTO-owned data while replacing the user-managed fields.
-        $schema_data = get_post_meta($post_id, 'metasync_schema_markup', true);
+        $schema_data = get_post_meta($post_id, Metasync_MCP_Sync_Logger::SCHEMA_MARKUP_META_KEY, true);
         if (!is_array($schema_data)) {
             $schema_data = [];
         }
@@ -160,7 +161,7 @@ class MCP_Tool_Update_Schema_Markup extends MCP_Tool_Base {
         }
 
         // Save schema data
-        update_post_meta($post_id, 'metasync_schema_markup', wp_slash($schema_data));
+        update_post_meta($post_id, Metasync_MCP_Sync_Logger::SCHEMA_MARKUP_META_KEY, wp_slash($schema_data));
 
         // Clear validation errors
         delete_post_meta($post_id, '_metasync_schema_validation_errors');
@@ -225,7 +226,7 @@ class MCP_Tool_Add_Schema_Type extends MCP_Tool_Base {
         $this->check_post_permission($post_id);
 
         // Get existing schema data
-        $schema_data = get_post_meta($post_id, 'metasync_schema_markup', true);
+        $schema_data = get_post_meta($post_id, Metasync_MCP_Sync_Logger::SCHEMA_MARKUP_META_KEY, true);
         if (empty($schema_data)) {
             $schema_data = ['enabled' => true, 'types' => []];
         }
@@ -244,7 +245,7 @@ class MCP_Tool_Add_Schema_Type extends MCP_Tool_Base {
         ];
 
         // Save updated schema data
-        update_post_meta($post_id, 'metasync_schema_markup', wp_slash($schema_data));
+        update_post_meta($post_id, Metasync_MCP_Sync_Logger::SCHEMA_MARKUP_META_KEY, wp_slash($schema_data));
 
         return $this->success([
             'post_id' => $post_id,
@@ -301,7 +302,7 @@ class MCP_Tool_Remove_Schema_Type extends MCP_Tool_Base {
         $this->check_post_permission($post_id);
 
         // Get existing schema data
-        $schema_data = get_post_meta($post_id, 'metasync_schema_markup', true);
+        $schema_data = get_post_meta($post_id, Metasync_MCP_Sync_Logger::SCHEMA_MARKUP_META_KEY, true);
         if (empty($schema_data) || empty($schema_data['types'])) {
             throw new Exception('No schema types found for this post');
         }
@@ -324,7 +325,7 @@ class MCP_Tool_Remove_Schema_Type extends MCP_Tool_Base {
         $schema_data['types'] = $new_types;
 
         // Save updated schema data
-        update_post_meta($post_id, 'metasync_schema_markup', wp_slash($schema_data));
+        update_post_meta($post_id, Metasync_MCP_Sync_Logger::SCHEMA_MARKUP_META_KEY, wp_slash($schema_data));
 
         // Clear validation errors
         delete_post_meta($post_id, '_metasync_schema_validation_errors');
@@ -376,7 +377,7 @@ class MCP_Tool_Validate_Schema extends MCP_Tool_Base {
         $post = $this->verify_post_exists($post_id);
 
         // Get schema data
-        $schema_data = get_post_meta($post_id, 'metasync_schema_markup', true);
+        $schema_data = get_post_meta($post_id, Metasync_MCP_Sync_Logger::SCHEMA_MARKUP_META_KEY, true);
 
         if (empty($schema_data) || !isset($schema_data['enabled']) || !$schema_data['enabled']) {
             return $this->success([
@@ -480,7 +481,7 @@ class MCP_Tool_Get_Schema_Content extends MCP_Tool_Base {
         $post = $this->verify_post_exists($post_id);
 
         // Get schema data
-        $schema_data = get_post_meta($post_id, 'metasync_schema_markup', true);
+        $schema_data = get_post_meta($post_id, Metasync_MCP_Sync_Logger::SCHEMA_MARKUP_META_KEY, true);
 
         if (empty($schema_data) || empty($schema_data['types'])) {
             return $this->success([
@@ -582,7 +583,7 @@ class MCP_Tool_Set_Schema_Content extends MCP_Tool_Base {
         );
 
         // Get existing schema data
-        $schema_data = get_post_meta($post_id, 'metasync_schema_markup', true);
+        $schema_data = get_post_meta($post_id, Metasync_MCP_Sync_Logger::SCHEMA_MARKUP_META_KEY, true);
         if (empty($schema_data)) {
             $schema_data = ['enabled' => true, 'types' => []];
         }
@@ -606,7 +607,7 @@ class MCP_Tool_Set_Schema_Content extends MCP_Tool_Base {
         }
 
         // Save updated schema data
-        update_post_meta($post_id, 'metasync_schema_markup', wp_slash($schema_data));
+        update_post_meta($post_id, Metasync_MCP_Sync_Logger::SCHEMA_MARKUP_META_KEY, wp_slash($schema_data));
 
         // Validate
         $validation_warnings = $schema_markup->validate_schema_requirements($post_id, $schema_type, $content);

@@ -18,6 +18,15 @@ class Metasync_Minification_Cache {
     const CRON_HOOK      = 'metasync_speed_cache_cleanup';
 
     /**
+     * Cache-key algorithm tags. The cache key is intentionally independent
+     * of METASYNC_VERSION so a plugin release does not re-minify the whole
+     * site; bump the affected tag only when the minifier output or the key
+     * inputs change and existing cached copies must be invalidated.
+     */
+    const JS_ALGO_TAG  = 'j2';
+    const CSS_ALGO_TAG = 'c2';
+
+    /**
      * Get the base cache directory path.
      */
     public static function get_cache_dir(): string {
@@ -35,12 +44,13 @@ class Metasync_Minification_Cache {
      * Compute cache key for a file.
      *
      * @param string $file_path Absolute path to the original file.
+     * @param string $type      'css' or 'js'; selects the algorithm tag.
      * @return string 8-char hash.
      */
-    public static function compute_hash(string $file_path): string {
-        $version = defined('METASYNC_VERSION') ? METASYNC_VERSION : '1.0.0';
-        $mtime   = file_exists($file_path) ? (string) filemtime($file_path) : '0';
-        return substr(md5($file_path . $mtime . $version), 0, 8);
+    public static function compute_hash(string $file_path, string $type = 'js'): string {
+        $mtime = file_exists($file_path) ? (string) filemtime($file_path) : '0';
+        $tag   = ($type === 'css') ? self::CSS_ALGO_TAG : self::JS_ALGO_TAG;
+        return substr(md5($file_path . $mtime . $tag), 0, 8);
     }
 
     /**
@@ -78,15 +88,21 @@ class Metasync_Minification_Cache {
      * @return array|false ['path' => ..., 'url' => ..., 'hash' => ...] or false.
      */
     public static function get_cached_file(string $handle, string $type, string $file_path) {
-        $hash = self::compute_hash($file_path);
+        $hash = self::compute_hash($file_path, $type);
         $cached_path = self::get_cached_path($handle, $type, $hash);
 
-        if (file_exists($cached_path)) {
-            return [
-                'path' => $cached_path,
-                'url'  => self::get_cached_url($handle, $type, $hash),
-                'hash' => $hash,
-            ];
+        // A zero-byte leftover must never be served as a script/stylesheet.
+        // is_file() first: filesize() on a missing file warns on every miss.
+        if (is_file($cached_path)) {
+            clearstatcache();
+            $size = filesize($cached_path);
+            if ($size !== false && $size > 0) {
+                return [
+                    'path' => $cached_path,
+                    'url'  => self::get_cached_url($handle, $type, $hash),
+                    'hash' => $hash,
+                ];
+            }
         }
 
         return false;
@@ -102,7 +118,13 @@ class Metasync_Minification_Cache {
      * @return array|false ['path' => ..., 'url' => ..., 'hash' => ...] or false on failure.
      */
     public static function store_cached_file(string $handle, string $type, string $file_path, string $content) {
-        $hash = self::compute_hash($file_path);
+        // Never store an empty result: a comment-only file minifies to
+        // nothing, and serving a zero-byte script breaks the page.
+        if (trim($content) === '') {
+            return false;
+        }
+
+        $hash = self::compute_hash($file_path, $type);
         $cached_path = self::get_cached_path($handle, $type, $hash);
         $dir = dirname($cached_path);
 
@@ -122,8 +144,32 @@ class Metasync_Minification_Cache {
             file_put_contents($htaccess, $rules);
         }
 
+        // Atomic write: write to a unique temp file in the same directory,
+        // verify it read-back, then rename it into place. No request can
+        // observe a half-written file, and the temp name is never referenced
+        // by any page so it cannot be fetched mid-write.
+        $temp = $cached_path . '.' . uniqid('tmp', true) . '.tmp';
         // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
-        if (file_put_contents($cached_path, $content) === false) {
+        if (file_put_contents($temp, $content, LOCK_EX) === false) {
+            if (file_exists($temp)) {
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink
+                unlink($temp);
+            }
+            return false;
+        }
+        clearstatcache();
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
+        if ((string) file_get_contents($temp) !== $content) {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink
+            unlink($temp);
+            return false;
+        }
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename
+        if (!rename($temp, $cached_path)) {
+            if (file_exists($temp)) {
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink
+                unlink($temp);
+            }
             return false;
         }
 
@@ -166,6 +212,18 @@ class Metasync_Minification_Cache {
             $type_dir = $cache_dir . $type . '/';
             if (!is_dir($type_dir)) {
                 continue;
+            }
+
+            // Crash-debris temp files are unreachable garbage at any age:
+            // clean them on every pass, not only after the TTL.
+            $temps = glob($type_dir . '*.tmp');
+            if ($temps) {
+                foreach ($temps as $temp) {
+                    // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink
+                    if (unlink($temp)) {
+                        $deleted++;
+                    }
+                }
             }
 
             $files = glob($type_dir . '*.min.' . $type);

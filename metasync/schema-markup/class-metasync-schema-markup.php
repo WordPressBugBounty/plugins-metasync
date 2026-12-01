@@ -24,6 +24,14 @@ class Metasync_Schema_Markup
     /** Shared instance — prevents MCP tools from re-registering hooks */
     private static $instance = null;
 
+    /**
+     * True once output_schema_markup() has queued an override-mode Product
+     * node that replaces WooCommerce's Product structured data on this request.
+     *
+     * @var bool
+     */
+    private $replacing_wc_product_schema = false;
+
     /** Schema types supported by the content REST/MCP endpoints */
     private static $supported_content_types = [
         'article', 'FAQPage', 'product', 'recipe',
@@ -1894,6 +1902,15 @@ class Metasync_Schema_Markup
                                 $json_ld = $this->generate_json_ld($post, $schema_type_data);
                                 if ($json_ld) {
                                     $all_json_ld[] = $json_ld;
+                                    // Override mode: this Product node replaces
+                                    // WooCommerce's, which is suppressed once
+                                    // the @graph below has actually rendered.
+                                    if (
+                                        $type_key === 'product'
+                                        && self::replaces_woocommerce_product_schema($post->ID)
+                                    ) {
+                                        $this->replacing_wc_product_schema = true;
+                                    }
                                 }
                             }
                         }
@@ -1963,6 +1980,15 @@ class Metasync_Schema_Markup
                 // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- already context-escaped by metasync_safe_json_ld_encode (wp_json_encode + "</" breakout neutralisation); a json_decode/wp_json_encode round-trip would corrupt Unicode payloads.
                 echo $graph_json;
                 echo "\n" . '</script>' . "\n";
+
+                // MetaSync's enriched Product node is now on the page, so drop
+                // WooCommerce's copy instead of emitting a second Product node.
+                // WooCommerce builds its Product data later in the request
+                // (woocommerce_single_product_summary / wp_footer), so the filter
+                // is registered only after the replacement has rendered.
+                if ($this->replacing_wc_product_schema) {
+                    add_filter('woocommerce_structured_data_product', [$this, 'suppress_woocommerce_product_structured_data'], 999);
+                }
             }
         }
 
@@ -1998,6 +2024,135 @@ class Metasync_Schema_Markup
             echo metasync_escape_json_ld_for_script($ca_schema_jsonld); // phpcs:ignore WordPress.Security.EscapeOutput -- validated JSON-LD from the authenticated publish payload, only `</` escaped for safe embedding
             echo "\n" . '</script>' . "\n";
         }
+    }
+
+    /**
+     * Whether WooCommerce owns the Product schema for this post.
+     *
+     * Ownership rules for Product schema on WooCommerce product pages:
+     * - Override OFF (default): WooCommerce emits its own Product node and
+     *   MetaSync emits none (not even a bare name/url/description stub).
+     * - Override ON: MetaSync's enriched Product node replaces WooCommerce's
+     *   (see replaces_woocommerce_product_schema()).
+     *
+     * @param int $post_id Post ID.
+     * @return bool True when MetaSync must not emit a Product node for the post.
+     */
+    public static function woocommerce_owns_product_schema($post_id)
+    {
+        if (!class_exists('WooCommerce')) {
+            return false;
+        }
+        if (!function_exists('get_post_type') || get_post_type($post_id) !== 'product') {
+            return false;
+        }
+        $metasync_options = get_option('metasync_options', []);
+        return empty($metasync_options['schema']['override_woocommerce_schema']);
+    }
+
+    /**
+     * Request-scoped memo for replaces_woocommerce_product_schema() — the
+     * answer is stable within a request, but the check (wc_get_product +
+     * post-meta reads) runs several times per product page (schema output
+     * plus each third-party graph filter).
+     *
+     * @var array<int, bool>
+     */
+    private static $replaces_wc_product_schema_cache = [];
+
+    /**
+     * Whether MetaSync's override-mode Product schema replaces WooCommerce's
+     * Product structured data (and competing SEO-plugin Product nodes) for
+     * this post.
+     *
+     * True only when MetaSync will actually render a replacement: WooCommerce
+     * is active, the override is on, schema output is enabled, the post is a
+     * real WC_Product, the post has an enabled MetaSync "product" schema type
+     * and no stored validation errors. In every other case WooCommerce stays
+     * the fallback owner so the page never ends up with zero Product nodes.
+     *
+     * @param int $post_id Post ID.
+     * @return bool
+     */
+    public static function replaces_woocommerce_product_schema($post_id)
+    {
+        $post_id = (int) $post_id;
+        if ($post_id <= 0 || !class_exists('WooCommerce')) {
+            return false;
+        }
+        if (array_key_exists($post_id, self::$replaces_wc_product_schema_cache)) {
+            return self::$replaces_wc_product_schema_cache[$post_id];
+        }
+
+        $result = self::compute_replaces_woocommerce_product_schema($post_id);
+        self::$replaces_wc_product_schema_cache[$post_id] = $result;
+        return $result;
+    }
+
+    /**
+     * Uncached ownership check; see replaces_woocommerce_product_schema().
+     *
+     * @param int $post_id Post ID.
+     * @return bool
+     */
+    private static function compute_replaces_woocommerce_product_schema($post_id)
+    {
+        $metasync_options = get_option('metasync_options', []);
+        if (empty($metasync_options['schema']['override_woocommerce_schema'])) {
+            return false;
+        }
+
+        if (
+            class_exists('Metasync_Feature_Flags')
+            && Metasync_Feature_Flags::is_disabled(Metasync_Feature_Flags::SCHEMA)
+        ) {
+            return false;
+        }
+
+        if (!function_exists('wc_get_product')) {
+            return false;
+        }
+        $product = wc_get_product($post_id);
+        if (!$product || !is_a($product, 'WC_Product')) {
+            return false;
+        }
+
+        $schema_data = get_post_meta($post_id, 'metasync_schema_markup', true);
+        if (!is_array($schema_data) || empty($schema_data['enabled']) || empty($schema_data['types']) || !is_array($schema_data['types'])) {
+            return false;
+        }
+        $has_product_type = false;
+        foreach ($schema_data['types'] as $schema_type_data) {
+            if (is_array($schema_type_data) && ($schema_type_data['type'] ?? '') === 'product') {
+                $has_product_type = true;
+                break;
+            }
+        }
+        if (!$has_product_type) {
+            return false;
+        }
+
+        $validation_errors = get_post_meta($post_id, '_metasync_schema_validation_errors', true);
+        if (!empty($validation_errors) && is_array($validation_errors)) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * `woocommerce_structured_data_product` callback used in override mode.
+     *
+     * Returning data without an @type makes WC_Structured_Data::set_data()
+     * reject it, so WooCommerce's Product node is dropped and only MetaSync's
+     * enriched replacement remains on the page.
+     *
+     * @param array $markup WooCommerce Product structured data.
+     * @return array Empty array.
+     */
+    public function suppress_woocommerce_product_structured_data($markup)
+    {
+        return [];
     }
 
     /**
@@ -2087,6 +2242,12 @@ class Metasync_Schema_Markup
     {
         $type = $schema_type_data['type'];
         $fields = $schema_type_data['fields'];
+
+        // WooCommerce owns Product schema while the override is off: decide
+        // before any base fields are built so no bare Product stub is emitted.
+        if ($type === 'product' && isset($post->ID) && self::woocommerce_owns_product_schema($post->ID)) {
+            return null;
+        }
 
         // Build base JSON-LD without @context (will be added at root level)
         // Map type keys to proper Schema.org @type values
@@ -2311,11 +2472,8 @@ class Metasync_Schema_Markup
         $override_wc = !empty($metasync_options['schema']['override_woocommerce_schema']);
         $wc_active = class_exists('WooCommerce');
 
-        // When WooCommerce is active and override is OFF, suppress MetaSync Product
-        // schema entirely — let WooCommerce handle its own Product structured data.
-        if ($wc_active && !$override_wc) {
-            return [];
-        }
+        // Ownership (WooCommerce active + override OFF) is decided in
+        // generate_json_ld() before the base fields are built.
 
         $product_data = [];
 

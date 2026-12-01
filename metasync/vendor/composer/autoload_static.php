@@ -312,6 +312,8 @@ class ComposerStaticInit8e5917ee534e616253713b8104fcda43
         'Test_Compatibility_Guard' => __DIR__ . '/../..' . '/code-minification/tests/Test_Compatibility_Guard.php',
         'Test_JS_Defer_Delay' => __DIR__ . '/../..' . '/code-minification/tests/Test_JS_Defer_Delay.php',
         'Test_JS_Minifier' => __DIR__ . '/../..' . '/code-minification/tests/Test_JS_Minifier.php',
+        'Test_JS_Minifier_Hardening' => __DIR__ . '/../..' . '/code-minification/tests/Test_JS_Minifier_Hardening.php',
+        'Test_Minification_Cache' => __DIR__ . '/../..' . '/code-minification/tests/Test_Minification_Cache.php',
         'Test_Minification_Settings' => __DIR__ . '/../..' . '/code-minification/tests/Test_Minification_Settings.php',
         'WPConfigAnchorNotFoundException' => __DIR__ . '/../..' . '/MetaSyncDebug.php',
         'WPConfigFileEmptyException' => __DIR__ . '/../..' . '/MetaSyncDebug.php',

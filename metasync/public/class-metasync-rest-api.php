@@ -376,6 +376,14 @@ class Metasync_Rest_Api
 			return true;
 		}
 
+		# The two llms.txt document routes join the carve-out: they are the
+		# same anonymous, read-only headless delivery as the six above, and a
+		# site that locks REST down would otherwise 401 the very document the
+		# frontend is trying to publish.
+		if (strcasecmp($path, 'seo/llms-txt') === 0 || strcasecmp($path, 'seo/llms-full-txt') === 0) {
+			return true;
+		}
+
 		return (bool) preg_match('#^seo/(post|term|author)/\d+$#i', $path)
 			|| (bool) preg_match('#^seo/post-type/[A-Za-z0-9_-]+$#i', $path);
 	}
@@ -923,6 +931,31 @@ class Metasync_Rest_Api
 				)
 			);
 		}
+
+		# The two llms.txt document routes: site-level documents rather than
+		# object payloads, so they carry their own schema and their own
+		# fail-closed funnel, but the same registration gate, method and
+		# public-read permission as the six above. llms.txt is public marketing
+		# data, the same class of content as the sitemap.
+		$llms_routes = array(
+			array('seo/llms-txt', 'get_headless_seo_llms_txt'),
+			array('seo/llms-full-txt', 'get_headless_seo_llms_full_txt'),
+		);
+
+		foreach ($llms_routes as $route) {
+			register_rest_route(
+				$this::namespace,
+				$route[0],
+				array(
+					array(
+						'methods' => 'GET',
+						'callback' => array($this, $route[1]),
+						'permission_callback' => '__return_true' // Public access
+					),
+					'schema' => array($this, 'get_headless_llms_schema'),
+				)
+			);
+		}
 	}
 
 	/**
@@ -994,6 +1027,102 @@ class Metasync_Rest_Api
 	public function get_headless_seo_posts_page()
 	{
 		return $this->headless_seo_response('posts_page', '');
+	}
+
+	/**
+	 * The llms.txt document, over REST.
+	 *
+	 * @return WP_REST_Response|WP_Error
+	 */
+	public function get_headless_seo_llms_txt()
+	{
+		return $this->headless_llms_response(false);
+	}
+
+	/**
+	 * The llms-full.txt document, over REST.
+	 *
+	 * @return WP_REST_Response|WP_Error
+	 */
+	public function get_headless_seo_llms_full_txt()
+	{
+		return $this->headless_llms_response(true);
+	}
+
+	/**
+	 * Serve one llms.txt document request, fail-closed.
+	 *
+	 * The document analogue of headless_seo_response(): every failure — the
+	 * mode off, the feature disabled, an empty generation, a resolution that
+	 * threw — becomes the same 404. Never a 500, never a partial document.
+	 *
+	 * The response is a one-field envelope rather than raw text so the
+	 * document arrives as JSON like every other route in this namespace; a
+	 * frontend serves it at its own /llms.txt route as text/plain.
+	 *
+	 * @param bool $full True for llms-full.txt.
+	 * @return WP_REST_Response|WP_Error
+	 */
+	private function headless_llms_response($full)
+	{
+		try {
+			$document = $this->headless_llms_document($full);
+		} catch (Throwable $e) {
+			$this->log_headless_seo_failure($full ? 'llms_full_txt' : 'llms_txt', $e);
+			$document = null;
+		}
+
+		if (!is_string($document) || $document === '') {
+			return new WP_Error(
+				'rest_seo_not_found',
+				esc_html__('No llms.txt document is available for this site.', 'metasync'),
+				array('status' => 404)
+			);
+		}
+
+		return rest_ensure_response(array('content' => $document));
+	}
+
+	/**
+	 * Resolve the llms.txt document for a headless request.
+	 *
+	 * The single point where the REST transport meets the document resolver.
+	 * Every gate — headless active, feature enabled, full-variant switch, URL
+	 * rehosting — lives in the generator method both transports share, so the
+	 * REST and WPGraphQL deliveries cannot drift.
+	 *
+	 * @param bool $full True for llms-full.txt.
+	 * @return string|null
+	 */
+	protected function headless_llms_document($full)
+	{
+		if (!class_exists('Metasync_Llms_Txt_Generator')) {
+			return null;
+		}
+
+		return (new Metasync_Llms_Txt_Generator())->get_headless_document($full);
+	}
+
+	/**
+	 * The response schema for the llms.txt document routes.
+	 *
+	 * @return array
+	 */
+	public function get_headless_llms_schema()
+	{
+		return array(
+			'$schema'    => 'http://json-schema.org/draft-04/schema#',
+			'title'      => 'metasync_headless_llms_txt',
+			'type'       => 'object',
+			'properties' => array(
+				'content' => array(
+					'description' => 'The llms.txt (or llms-full.txt) document, ready to serve as text/plain. Every URL in it is on the public frontend domain.',
+					'type'        => 'string',
+					'context'     => array('view'),
+					'readonly'    => true,
+				),
+			),
+		);
 	}
 
 	/**

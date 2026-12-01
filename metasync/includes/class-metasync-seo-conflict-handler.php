@@ -997,6 +997,10 @@ class Metasync_SEO_Conflict_Handler {
             $output = $this->strip_breadcrumb_from_graph($output);
         }
 
+        if (is_array($output) && $this->metasync_replaces_product_schema()) {
+            $output = $this->strip_product_from_graph($output);
+        }
+
         return $output;
     }
 
@@ -1713,6 +1717,10 @@ class Metasync_SEO_Conflict_Handler {
             $data = $this->strip_breadcrumb_from_graph($data);
         }
 
+        if (is_array($data) && $this->metasync_replaces_product_schema()) {
+            $data = $this->strip_product_from_graph($data);
+        }
+
         return $data;
     }
 
@@ -2058,6 +2066,10 @@ class Metasync_SEO_Conflict_Handler {
             $data = $this->strip_breadcrumb_from_graph($data);
         }
 
+        if (is_array($data) && $this->metasync_replaces_product_schema()) {
+            $data = $this->strip_product_from_graph($data);
+        }
+
         return $data;
     }
 
@@ -2153,6 +2165,61 @@ class Metasync_SEO_Conflict_Handler {
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+
+    /**
+     * Strip Product nodes (plain or multi-typed) from a third-party SEO
+     * plugin's JSON-LD @graph, used when MetaSync's override-mode Product
+     * schema replaces every other Product node on the page.
+     *
+     * @param  array $graph The @graph array from a third-party SEO plugin.
+     * @return array
+     */
+    private function strip_product_from_graph($graph) {
+        // Same key-shape rule as strip_breadcrumb_from_graph(): Rank Math's
+        // string-keyed graph keeps its keys, list graphs are re-indexed.
+        $has_string_keys = false;
+        foreach (array_keys($graph) as $key) {
+            if (is_string($key)) {
+                $has_string_keys = true;
+                break;
+            }
+        }
+
+        foreach ($graph as $key => $entry) {
+            if (!is_array($entry) || !isset($entry['@type'])) {
+                continue;
+            }
+            $type = $entry['@type'];
+            if ($type === 'Product' || (is_array($type) && in_array('Product', $type, true))) {
+                unset($graph[$key]);
+            }
+        }
+
+        return $has_string_keys ? $graph : array_values($graph);
+    }
+
+    /**
+     * Whether MetaSync's override-mode Product schema replaces every other
+     * Product node on the current page (WooCommerce product with the
+     * "Override WooCommerce schema" option on and a renderable MetaSync
+     * Product type). See Metasync_Schema_Markup::replaces_woocommerce_product_schema().
+     *
+     * @return bool
+     */
+    private function metasync_replaces_product_schema() {
+        // Cheap environment checks first: without WooCommerce there is no
+        // Product schema to replace, so skip the WP query-state lookups.
+        if (!class_exists('WooCommerce') || !class_exists('Metasync_Schema_Markup')) {
+            return false;
+        }
+        // Term archives answer get_current_object_id() with a term id, which
+        // must never be used for post-meta reads.
+        if (!$this->current_object_is_post()) {
+            return false;
+        }
+        $id = $this->get_current_object_id();
+        return !empty($id) && Metasync_Schema_Markup::replaces_woocommerce_product_schema($id);
+    }
 
     /**
      * Strip BreadcrumbList nodes from a JSON-LD @graph array and remove

@@ -1885,13 +1885,26 @@ class Metasync
 	public static function get_whitelabel_logo()
 	{
 		$whitelabel = self::get_whitelabel_settings();
-		
+
 		// Return logo if it's set and is a valid URL
 		// Users should be able to set a custom logo without requiring a custom domain
 		if (!empty($whitelabel['logo'])) {
 			return $whitelabel['logo'];
 		}
-		
+
+		// The White Label form migrates the legacy `logo` key into the
+		// themed `logo_light`/`logo_dark` keys on save (the legacy key has no
+		// input of its own), so after any White Label save the themed values
+		// are the live source. Readers keyed only to the legacy value (the
+		// block editor sidebar icon, the connect debug payload) must follow
+		// the migration or the icon silently reverts to the bundled default.
+		if (!empty($whitelabel['logo_light'])) {
+			return $whitelabel['logo_light'];
+		}
+		if (!empty($whitelabel['logo_dark'])) {
+			return $whitelabel['logo_dark'];
+		}
+
 		return null;
 	}
 

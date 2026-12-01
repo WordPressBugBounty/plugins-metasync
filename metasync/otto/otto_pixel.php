@@ -2234,8 +2234,11 @@ function metasync_process_otto_seo_data($route, $allow_defer = true, $deferral_c
                                     break;
                             }
 
-                            if (is_scalar($field_value) && trim((string) $field_value) === '') {
-                                $title = str_replace(' Update (...)', ' Cleanup (previous value removed)', $title);
+                            $is_cleanup = $field_value === null
+                                || (is_array($field_value) && empty($field_value))
+                                || (is_scalar($field_value) && trim((string) $field_value) === '');
+                            if ($is_cleanup && $title !== '') {
+                                $title = preg_replace('/ Update(?: \(.*\))?$/', ' Cleanup (previous value removed)', $title);
                             }
 
                             if (!empty($title)) {
@@ -2337,8 +2340,11 @@ function metasync_process_otto_seo_data($route, $allow_defer = true, $deferral_c
                                     break;
                             }
 
-                            if (is_scalar($field_value) && trim((string) $field_value) === '') {
-                                $title = str_replace(' Update (...)', ' Cleanup (previous value removed)', $title);
+                            $is_cleanup = $field_value === null
+                                || (is_array($field_value) && empty($field_value))
+                                || (is_scalar($field_value) && trim((string) $field_value) === '');
+                            if ($is_cleanup && $title !== '') {
+                                $title = preg_replace('/ Update(?: \(.*\))?$/', ' Cleanup (previous value removed)', $title);
                             }
 
                             if (!empty($title)) {
@@ -2454,8 +2460,11 @@ function metasync_process_otto_seo_data($route, $allow_defer = true, $deferral_c
                                     break;
                             }
 
-                            if (is_scalar($field_value) && trim((string) $field_value) === '') {
-                                $title = str_replace(' Update (...)', ' Cleanup (previous value removed)', $title);
+                            $is_cleanup = $field_value === null
+                                || (is_array($field_value) && empty($field_value))
+                                || (is_scalar($field_value) && trim((string) $field_value) === '');
+                            if ($is_cleanup && $title !== '') {
+                                $title = preg_replace('/ Update(?: \(.*\))?$/', ' Cleanup (previous value removed)', $title);
                             }
 
                             if (!empty($title)) {
@@ -2559,8 +2568,11 @@ function metasync_process_otto_seo_data($route, $allow_defer = true, $deferral_c
                                     break;
                             }
 
-                            if (is_scalar($field_value) && trim((string) $field_value) === '') {
-                                $title = str_replace(' Update (...)', ' Cleanup (previous value removed)', $title);
+                            $is_cleanup = $field_value === null
+                                || (is_array($field_value) && empty($field_value))
+                                || (is_scalar($field_value) && trim((string) $field_value) === '');
+                            if ($is_cleanup && $title !== '') {
+                                $title = preg_replace('/ Update(?: \(.*\))?$/', ' Cleanup (previous value removed)', $title);
                             }
 
                             if (!empty($title)) {
@@ -2676,8 +2688,11 @@ function metasync_process_otto_seo_data($route, $allow_defer = true, $deferral_c
                         break;
                 }
 
-                if (is_scalar($field_value) && trim((string) $field_value) === '') {
-                    $title = str_replace(' Update (...)', ' Cleanup (previous value removed)', $title);
+                $is_cleanup = $field_value === null
+                    || (is_array($field_value) && empty($field_value))
+                    || (is_scalar($field_value) && trim((string) $field_value) === '');
+                if ($is_cleanup && $title !== '') {
+                    $title = preg_replace('/ Update(?: \(.*\))?$/', ' Cleanup (previous value removed)', $title);
                 }
 
                 if (!empty($title)) {

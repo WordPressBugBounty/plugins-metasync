@@ -1835,18 +1835,28 @@ class Metasync_Settings_Fields {
 
     public function local_seo_opening_hours_callback()
     {
-        $days_name = ['Monday', 'Tuseday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+        $days_name = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
         $days = isset(Metasync::get_option('localseo')['days']) ? Metasync::get_option('localseo')['days'] : '';
         $times = isset(Metasync::get_option('localseo')['times']) ? Metasync::get_option('localseo')['times'] : '';
+
+        // Pair days and times by row index (not by day name) so repeated days,
+        // e.g. two Tuesday rows for a mid-day break, are preserved.
+        $rows = [];
+        if (!empty($days)) {
+            foreach ((array) $days as $i => $day_name) {
+                $day_time = is_array($times) ? ($times[$i] ?? '') : '';
+                if ($day_name === 'Tuseday') {
+                    $day_name = 'Tuesday'; // Legacy typo stored by older versions.
+                }
+                $rows[] = [$day_name, $day_time];
+            }
+        }
 
     ?>
         <ul id="daysTime">
             <?php
-            $opening_days = [];
-            if ($days && $times) {
-                $opening_days = array_combine($days, $times);
-            }
-            foreach ($opening_days as $day_name => $day_time) {
+            foreach ($rows as $row) {
+                list($day_name, $day_time) = $row;
             ?>
                 <li>
                     <select name="<?php echo esc_attr(Metasync_Admin::option_key . '[localseo][days][]') ?>">
@@ -1860,7 +1870,7 @@ class Metasync_Settings_Fields {
                     <button id="timeDelete">Delete</button>
                 </li>
             <?php } ?>
-            <?php if (empty($opening_days)) { ?>
+            <?php if (empty($rows)) { ?>
                 <li>
                     <select name="<?php echo esc_attr(Metasync_Admin::option_key . '[localseo][days][]') ?>">
                         <?php
@@ -1876,7 +1886,7 @@ class Metasync_Settings_Fields {
         </ul>
     <?php
 
-        printf(' <input type="hidden" id="days_time_count" value="%s"/>', count($opening_days));
+        printf(' <input type="hidden" id="days_time_count" value="%s"/>', count($rows));
         printf(' <input class="button-secondary" type="button" id="addNewTime" value="Add Time">');
         printf(' <br> <span class="description"> Select opening hours. You can add multiple sets if you have different opening or closing hours on some days or if you have a mid-day break. Times are specified using 24:00 time. </span>');
     }
@@ -1891,17 +1901,28 @@ class Metasync_Settings_Fields {
 
         <ul id="phone-numbers">
             <?php
+            // Pair rows by index rather than keying by contact type, so that
+            // several numbers sharing one type (e.g. two Sales lines) are all kept.
             $phone_numbers = [];
-            if ($types && $numbers) {
-                $phone_numbers = array_combine($types, $numbers);
+            if (is_array($types) && is_array($numbers) && $types && $numbers) {
+                $type_list = array_values($types);
+                $number_list = array_values($numbers);
+                foreach ($type_list as $i => $phone_type) {
+                    $phone_numbers[] = [
+                        'type'   => (string) $phone_type,
+                        'number' => (string) ($number_list[$i] ?? ''),
+                    ];
+                }
             }
-            foreach ($phone_numbers as $phone_type => $phone_number) {
+            foreach ($phone_numbers as $phone_row) {
+                $phone_type = $phone_row['type'];
+                $phone_number = $phone_row['number'];
             ?>
                 <li>
                     <select name="<?php echo esc_attr(Metasync_Admin::option_key . '[localseo][phonetype][]') ?>">
                         <?php
                         foreach ($number_types as $type) {
-                            printf('<option value="%s" %s >%s</option>', esc_attr($type), selected(esc_attr($type), esc_attr($phone_type)), esc_attr($type));
+                            printf('<option value="%s" %s >%s</option>', esc_attr($type), selected($type, $phone_type, false), esc_attr($type));
                         }
                         ?>
                     </select>

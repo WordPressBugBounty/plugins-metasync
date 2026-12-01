@@ -218,6 +218,20 @@ class Metasync_Headless_Graphql
     const SITEMAP_FIELD_NAME = 'metasyncSitemap';
 
     /**
+     * Root field returning the llms.txt document.
+     */
+    const LLMS_TXT_FIELD_NAME = 'metasyncLlmsTxt';
+
+    /**
+     * Root field returning the llms-full.txt document.
+     *
+     * A separate field rather than an argument on the first: the full
+     * document can be large, and a field a frontend never selects costs it
+     * nothing.
+     */
+    const LLMS_FULL_TXT_FIELD_NAME = 'metasyncLlmsFullTxt';
+
+    /**
      * Hook registration into WPGraphQL's schema build.
      *
      * Safe to call unconditionally: `graphql_register_types` only ever fires
@@ -583,6 +597,22 @@ class Metasync_Headless_Graphql
             array(__CLASS__, 'resolve_sitemap'),
             'Every URL Search Atlas would publish in the XML sitemap, on the public frontend domain, so a frontend can serve a sitemap at whatever routes it uses. Returns the complete list and takes no pagination argument: our sitemap files are split purely by count, so a segment number is not a stable set of URLs. Null — as distinct from an empty list — means the list could not be produced for this request and a previously fetched copy should be kept.',
             array('list_of' => self::SITEMAP_TYPE_NAME)
+        );
+
+        self::register_field(
+            self::ROOT_TYPE_NAME,
+            self::LLMS_TXT_FIELD_NAME,
+            array(__CLASS__, 'resolve_llms_txt'),
+            'The llms.txt document Search Atlas generates, ready to serve at the frontend\'s own /llms.txt route as text/plain. Every URL in it is on the public frontend domain. Null means no document is available (the feature is off or headless is not configured) and a previously fetched copy should be kept. Takes no arguments: there is exactly one document.',
+            'String'
+        );
+
+        self::register_field(
+            self::ROOT_TYPE_NAME,
+            self::LLMS_FULL_TXT_FIELD_NAME,
+            array(__CLASS__, 'resolve_llms_full_txt'),
+            'The llms-full.txt document (the listing plus each entry\'s full content, up to the generator\'s size limits), ready to serve as text/plain. Every URL in it is on the public frontend domain. Null means no document is available (the feature or its full variant is off, or headless is not configured) and a previously fetched copy should be kept. A separate field from metasyncLlmsTxt because this document can be large.',
+            'String'
         );
     }
 
@@ -997,6 +1027,73 @@ class Metasync_Headless_Graphql
         }
 
         return gmdate('Y-m-d\TH:i:s+00:00', $timestamp);
+    }
+
+    /**
+     * The llms.txt document, over GraphQL.
+     *
+     * @return string|null
+     */
+    public static function resolve_llms_txt()
+    {
+        return self::resolve_llms_document(false);
+    }
+
+    /**
+     * The llms-full.txt document, over GraphQL.
+     *
+     * @return string|null
+     */
+    public static function resolve_llms_full_txt()
+    {
+        return self::resolve_llms_document(true);
+    }
+
+    /**
+     * Serve one llms.txt document request, fail-closed.
+     *
+     * The document analogue of the field resolvers above: a payload the
+     * generator refused, and anything that threw mid-resolution, all become
+     * the same null. The document shares an endpoint with the content queries
+     * a page is built from, so a raise here would fail the whole request —
+     * and an absent document is "keep the copy you have", never an empty
+     * llms.txt.
+     *
+     * @param bool $full True for llms-full.txt.
+     * @return string|null
+     */
+    private static function resolve_llms_document($full)
+    {
+        try {
+            $document = static::payload_for_llms($full);
+        } catch (Throwable $e) {
+            self::log_failure($full ? 'resolve_llms_full_txt' : 'resolve_llms_txt', $e);
+
+            return null;
+        }
+
+        return is_string($document) && $document !== '' ? $document : null;
+    }
+
+    /**
+     * Resolve the llms.txt document for a headless GraphQL request.
+     *
+     * Transport only: every gate — headless active, the feature switches, URL
+     * rehosting, the shared transient cache — lives in the generator method
+     * this calls, the same one the REST routes call, so the two deliveries
+     * cannot drift. The class_exists leg is the update-window case, matching
+     * payload_for_sitemap().
+     *
+     * @param bool $full True for llms-full.txt.
+     * @return string|null
+     */
+    protected static function payload_for_llms($full)
+    {
+        if (!class_exists('Metasync_Llms_Txt_Generator')) {
+            return null;
+        }
+
+        return (new Metasync_Llms_Txt_Generator())->get_headless_document($full);
     }
 
     /**

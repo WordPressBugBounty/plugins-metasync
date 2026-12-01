@@ -173,6 +173,10 @@ class MCP_Tool_Update_Robots_Txt extends MCP_Tool_Base {
         return $this->success([
             'file_path' => ABSPATH . 'robots.txt',
             'bytes_written' => $outcome['written'] ? strlen($content) : 0,
+            // 'physical' = the real file on disk, 'virtual' = option storage
+            // on hosts where no physical robots.txt can exist. Reported so an
+            // agent can tell a served change from a virtual-only one.
+            'write_mode' => $outcome['mode'],
             'url' => site_url('robots.txt'),
             'backup_created' => $outcome['backup_created']
         ], $message);
@@ -428,23 +432,39 @@ class MCP_Tool_Add_Robots_Rule extends MCP_Tool_Base {
         $read = $robots_txt->read_robots_file();
         $content = is_wp_error($read) ? '' : $read;
 
+        // Normalise line endings before parsing. Splitting CRLF content on
+        // "\n" leaves "\r" on every line, which broke the user-agent
+        // comparison below: the rule was inserted before "User-agent: *"
+        // (outside any group) because "User-agent: *\r" never equaled the
+        // plain comparison string.
+        $content = str_replace(array("\r\n", "\r"), "\n", $content);
+
         // Parse content to find or create user-agent block
         $lines = explode("\n", $content);
         $new_lines = [];
         $found_user_agent = false;
+        $rule_exists = false;
         $added = false;
 
         foreach ($lines as $line) {
             $new_lines[] = $line;
 
-            // Check if we found the matching user-agent
-            if (stripos($line, "User-agent: $user_agent") !== false) {
+            // Check if we found the matching user-agent. The comparison is
+            // an exact (case-insensitive) directive match: a substring match
+            // also targeted "Googlebot" when the caller asked for "Google".
+            if (strcasecmp(trim($line), "User-agent: $user_agent") === 0) {
                 $found_user_agent = true;
+            } elseif ($found_user_agent && trim($line) === $rule) {
+                // Adding the same directive twice is not useful and makes
+                // repeated automation calls non-idempotent.
+                $rule_exists = true;
             }
 
             // If we found the user-agent and hit a blank line or another user-agent, add rule before
-            if ($found_user_agent && !$added) {
-                if (trim($line) === '' || (stripos($line, 'User-agent:') !== false && $line !== "User-agent: $user_agent")) {
+            if ($found_user_agent && !$added && !$rule_exists) {
+                $is_other_user_agent = stripos(trim($line), 'User-agent:') === 0
+                    && strcasecmp(trim($line), "User-agent: $user_agent") !== 0;
+                if (trim($line) === '' || $is_other_user_agent) {
                     array_pop($new_lines); // Remove the blank/user-agent line temporarily
                     $new_lines[] = $rule;
                     $new_lines[] = $line; // Add it back
@@ -454,8 +474,8 @@ class MCP_Tool_Add_Robots_Rule extends MCP_Tool_Base {
             }
         }
 
-        // If user-agent not found, add new block
-        if (!$added) {
+        // If user-agent not found and the rule is not already present, add new block
+        if (!$added && !$rule_exists) {
             if (!empty($content) && substr($content, -1) !== "\n") {
                 $new_lines[] = '';
             }
@@ -472,10 +492,14 @@ class MCP_Tool_Add_Robots_Rule extends MCP_Tool_Base {
             throw new Exception($result->get_error_message()); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- JSON-RPC error payload, JSON-encoded on output, never rendered as HTML; escaping here would corrupt message bytes
         }
 
+        $outcome = $robots_txt->get_last_write_outcome();
+
         return $this->success([
             'rule' => $rule,
             'user_agent' => $user_agent,
             'robots_txt_length' => strlen($new_content),
+            // 'physical' = the real file on disk, 'virtual' = option storage.
+            'write_mode' => $outcome['mode'],
             'message' => 'Rule added to robots.txt successfully',
         ]);
     }
@@ -529,6 +553,11 @@ class MCP_Tool_Remove_Robots_Rule extends MCP_Tool_Base {
             throw new Exception($content->get_error_message()); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- JSON-RPC error payload, JSON-encoded on output, never rendered as HTML; escaping here would corrupt message bytes
         }
 
+        // Normalise line endings before matching, mirroring the add-rule
+        // tool, so a CRLF file's rules compare cleanly and the rewritten
+        // file keeps consistent LF endings.
+        $content = str_replace(array("\r\n", "\r"), "\n", $content);
+
         $lines = explode("\n", $content);
         $new_lines = [];
         $removed = false;
@@ -554,9 +583,13 @@ class MCP_Tool_Remove_Robots_Rule extends MCP_Tool_Base {
             throw new Exception($result->get_error_message()); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- JSON-RPC error payload, JSON-encoded on output, never rendered as HTML; escaping here would corrupt message bytes
         }
 
+        $outcome = $robots_txt->get_last_write_outcome();
+
         return $this->success([
             'rule' => $rule,
             'robots_txt_length' => strlen($new_content),
+            // 'physical' = the real file on disk, 'virtual' = option storage.
+            'write_mode' => $outcome['mode'],
             'message' => 'Rule removed from robots.txt successfully',
         ]);
     }

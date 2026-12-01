@@ -11,6 +11,12 @@ if (!defined('ABSPATH')) {
  * caches output in transients, and invalidates the cache on post or
  * settings changes. Modeled after Metasync_Sitemap_Generator.
  *
+ * On a headless install the same documents are also resolved for the headless
+ * delivery surface (REST + WPGraphQL) through get_headless_document(): the
+ * frontend owns the public domain, so every URL the document carries is
+ * rehosted onto it there, and the classic WordPress-host routes serve the
+ * rehosted links as well.
+ *
  * @package    Metasync
  * @subpackage Metasync/llms-txt
  */
@@ -44,6 +50,14 @@ class Metasync_Llms_Txt_Generator
         // Sync robots.txt when the enabled setting changes.
         add_action('update_option_' . self::OPTION_KEY, array($this, 'on_settings_changed'), 10, 2);
         add_action('add_option_' . self::OPTION_KEY,    array($this, 'on_settings_changed'), 10, 2);
+
+        // A headless settings change (flag, frontend domain, slash policy, path
+        // prefixes) rewrites every URL a cached document carries. The shared
+        // plugin option is watched the same way the sitemap generator watches
+        // it: any write that changed the headless block drops both cached
+        // documents, and the next read regenerates under the new settings.
+        add_action('update_option_metasync_options', array($this, 'invalidate_on_headless_change'), 10, 2);
+        add_action('add_option_metasync_options', array($this, 'invalidate_on_headless_add'), 10, 2);
     }
 
     /**
@@ -96,6 +110,11 @@ class Metasync_Llms_Txt_Generator
             }
         }
 
+        // On a headless install this document is published on the WordPress
+        // host too, and its URLs must name the public frontend like every
+        // other URL the plugin emits. The sweep is inert on a classic install.
+        $content = $this->rehost_document_urls($content);
+
         metasync_discard_buffered_output();
         status_header(200);
         header('Content-Type: text/plain; charset=utf-8');
@@ -141,7 +160,7 @@ class Metasync_Llms_Txt_Generator
             $content .= '## ' . $label . "\n";
             foreach ($items as $post) {
                 $desc = $this->resolve_description($post);
-                $line = '- [' . wp_strip_all_tags($post->post_title) . '](' . get_permalink($post) . ')';
+                $line = '- [' . wp_strip_all_tags($post->post_title) . '](' . $this->entry_url($post) . ')';
                 if ($desc !== '') {
                     $line .= ': ' . $desc;
                 }
@@ -152,7 +171,7 @@ class Metasync_Llms_Txt_Generator
 
         if (!empty($settings['llms_full_enabled'])) {
             $content .= "## Optional\n";
-            $content .= '- [llms-full.txt](' . site_url('/llms-full.txt') . '): Extended version with full content' . "\n";
+            $content .= '- [llms-full.txt](' . $this->document_url('llms-full.txt') . '): Extended version with full content' . "\n";
         }
 
         return $content;
@@ -207,6 +226,355 @@ class Metasync_Llms_Txt_Generator
         }
 
         return $content;
+    }
+
+    /**
+     * The llms.txt document, resolved for headless delivery.
+     *
+     * The single resolution point both headless transports call: the REST
+     * routes and the WPGraphQL root fields serve exactly what this returns,
+     * so the two cannot drift, and it reuses the classic generator's settings,
+     * transients and invalidation rather than keeping a second copy of any of
+     * them.
+     *
+     * Fail closed like every other headless surface: an unconfigured install,
+     * a disabled feature, a disabled full variant and an empty document all
+     * answer null. A null is "no answer" — the frontend keeps whatever copy it
+     * already has — never an empty llms.txt.
+     *
+     * @param bool $full True for llms-full.txt, false for llms.txt.
+     * @return string|null The document, every URL on the frontend domain.
+     */
+    public function get_headless_document(bool $full = false)
+    {
+        // is_active(), not merely is_enabled(): without a frontend domain
+        // there is nothing to rehost onto, and serving the document with
+        // WordPress-host URLs in it is exactly what this surface must never
+        // do. The sitemap delivery gates the same way.
+        if (!class_exists('Metasync_Headless_Config') || !Metasync_Headless_Config::is_active()) {
+            return null;
+        }
+
+        $settings = $this->get_settings();
+
+        if (empty($settings['enabled'])) {
+            return null;
+        }
+
+        // The full variant has its own switch, mirroring the 404 the classic
+        // route answers when it is off. Read through isset() + cast rather
+        // than empty(): a missing key and a stored falsy value mean the same
+        // thing here, and this stays a runtime question rather than
+        // something a static analyser can constant-fold into a claim about
+        // the $full argument below.
+        $full_enabled = isset($settings['llms_full_enabled']) && (bool) $settings['llms_full_enabled'];
+        if ($full && !$full_enabled) {
+            return null;
+        }
+
+        // The same transients the classic route uses, read the same way:
+        // miss -> generate -> store. One cache, one invalidation story.
+        $transient_key = $full ? self::TRANSIENT_FULL : self::TRANSIENT_SHORT;
+        $content = get_transient($transient_key);
+
+        if (false === $content || $content === '') {
+            if ($full) {
+                $content = $this->generate_full();
+            } else {
+                $content = $this->generate();
+            }
+            if ($content !== '') {
+                set_transient($transient_key, $content, self::CACHE_TTL);
+            }
+        }
+
+        if ($content === '') {
+            return null;
+        }
+
+        return $this->rehost_document_urls($content);
+    }
+
+    /**
+     * Move every URL in a document onto the frontend domain.
+     *
+     * Entry links are rehosted at generation time, where each link's post type
+     * is known; this sweep covers everything else that can carry a
+     * WordPress-host URL — content links and image URLs inside llms-full.txt,
+     * a cached document generated before headless was configured — by
+     * replacing the WordPress origins with the frontend origin and keeping
+     * the path. Inert on a classic install and idempotent on an already
+     * rehosted document.
+     *
+     * @param string $content Document content.
+     * @return string Content with no WordPress-host URLs.
+     */
+    private function rehost_document_urls($content)
+    {
+        if (!class_exists('Metasync_Headless_Config') || !Metasync_Headless_Config::is_active()) {
+            return $content;
+        }
+
+        $frontend = Metasync_Headless_Config::get_frontend_domain();
+        if ($frontend === '') {
+            return $content;
+        }
+
+        foreach ($this->wordpress_url_origins() as $origin) {
+            $content = $this->swap_origin($content, $origin, $frontend);
+        }
+
+        return $content;
+    }
+
+    /**
+     * Every origin spelling this install's own URLs can carry.
+     *
+     * home_url() and site_url() themselves, plus two variants real content
+     * regularly holds: the same host under the opposite scheme (content
+     * imported while the site ran http, or vice versa), and the
+     * protocol-relative //host/ form. Degenerate values are refused rather
+     * than trusted: on installs where WP_HOME is derived from $_SERVER, a
+     * CLI context can hand back something like ":/", and an origin that is
+     * not scheme://host would otherwise be swapped into every match in the
+     * document — ":" alone rewrites every colon in it.
+     *
+     * Subdirectory installs also contribute each spelling with the site path
+     * attached, so embedded links leave the install path behind, and the
+     * list is returned longest-first so a path-carrying spelling is swept
+     * before its bare-origin sibling.
+     *
+     * @return string[] Distinct origins, deduplicated, longest first.
+     */
+    private function wordpress_url_origins()
+    {
+        $raw = [home_url('/'), site_url('/')];
+
+        $origins = [];
+        foreach ($raw as $candidate) {
+            $candidate = rtrim((string) $candidate, '/');
+
+            if (strpos($candidate, '://') === false) {
+                continue;
+            }
+
+            $parts = wp_parse_url($candidate);
+            if (!is_array($parts) || empty($parts['host'])) {
+                continue;
+            }
+
+            $scheme = isset($parts['scheme']) ? (string) $parts['scheme'] : 'https';
+            if ($scheme !== 'http' && $scheme !== 'https') {
+                $scheme = 'https';
+            }
+
+            $host = (string) $parts['host'];
+            $port = !empty($parts['port']) ? ':' . (int) $parts['port'] : '';
+
+            $spellings = [
+                $scheme . '://' . $host . $port,
+                // The opposite-scheme spelling of the same origin.
+                ($scheme === 'https' ? 'http' : 'https') . '://' . $host . $port,
+                // The protocol-relative spelling, swept together with its "//"
+                // so an absolute https://host match cannot double-fire for it.
+                '//' . $host . $port,
+            ];
+
+            // A subdirectory install reports the site path inside every URL
+            // WordPress emits, and embedded links in the document carry it
+            // too. Each spelling is therefore also swept with the install
+            // path attached, so a swept link comes out under the same rule
+            // the canonical URL builder applies to entry links.
+            $path = isset($parts['path']) ? rtrim((string) $parts['path'], '/') : '';
+            if ($path !== '') {
+                foreach ($spellings as $spelling) {
+                    $origins[$spelling . $path] = true;
+                }
+            }
+
+            foreach ($spellings as $spelling) {
+                $origins[$spelling] = true;
+            }
+        }
+
+        $list = array_keys($origins);
+
+        // Longest first: a spelling carrying the install path must be swept
+        // before its bare-origin sibling consumes the shorter match.
+        usort($list, static function ($a, $b) {
+            return strlen($b) <=> strlen($a);
+        });
+
+        return $list;
+    }
+
+    /**
+     * Replace one origin spelling with the frontend origin.
+     *
+     * Anchored: the origin is only replaced when what follows it cannot be
+     * part of a longer host, so https://example.com does not match inside
+     * https://example.community, and a frontend domain that happens to extend
+     * the WordPress host leaves already-rehosted URLs alone (idempotence).
+     * The match is case-insensitive (hosts and schemes are) and a portless
+     * spelling never touches a URL on the same host with a port.
+     *
+     * @param string $content  Document content.
+     * @param string $origin   One origin spelling: scheme://host[:port], or
+     *                         the protocol-relative //host[:port] form.
+     * @param string $frontend Frontend origin.
+     * @return string
+     */
+    private function swap_origin($content, $origin, $frontend)
+    {
+        // The protocol-relative spelling must sit at a URL boundary: not
+        // directly after the ":" of a scheme, and not inside another URL's
+        // path (an archive link like .../2026//host must not be rewritten).
+        $anchor = strpos($origin, '//') === 0 ? '(?<![\p{L}\p{N}.:-])' : '';
+
+        // "_" is a host-continuation character too (not valid DNS, but used
+        // in internal spellings), so it joins the lookahead class. ":" plus
+        // a digit is a port, so a portless spelling leaves a ported URL
+        // alone: "http://localhost" must not rewrite the frontend's own
+        // "http://localhost:3000" into "...:3000:3000". Hosts and schemes
+        // are case-insensitive, so the match is too.
+        $tail = '(?![\p{L}\p{N}._-]|:\d)';
+
+        $replaced = preg_replace('#' . $anchor . preg_quote($origin, '#') . $tail . '#ui', $frontend, $content);
+
+        if (!is_string($replaced) && preg_match('/[^\x00-\x7F]/', $origin) !== 1) {
+            // The /u flag rejects invalid UTF-8 content wholesale. A
+            // byte-wise pass over an ASCII origin still sweeps it and leaves
+            // the broken bytes exactly as they were, which beats serving
+            // unswept backend URLs from a document with one bad byte.
+            $replaced = preg_replace('#' . $anchor . preg_quote($origin, '#') . $tail . '#i', $frontend, $content);
+        }
+
+        return is_string($replaced) ? $replaced : $content;
+    }
+
+    /**
+     * The public URL for one document entry.
+     *
+     * Under active headless the WordPress permalink is rehosted through the
+     * shared URL builder with the entry's post type, so per-post-type path
+     * prefixes and the trailing-slash policy apply exactly as they do to
+     * canonicals and og:url. On a classic (or unconfigured) install the
+     * permalink is emitted exactly as before, byte for byte.
+     *
+     * @param WP_Post $post
+     * @return string
+     */
+    protected function entry_url($post)
+    {
+        $permalink = get_permalink($post);
+
+        if (
+            class_exists('Metasync_Headless_Config')
+            && class_exists('Metasync_Headless_Url_Builder')
+            && Metasync_Headless_Config::is_active()
+        ) {
+            // The builder takes mixed and answers '' for anything it cannot
+            // rehost, so a permalink WordPress could not build falls back to
+            // the raw value below, exactly as the classic path emitted it.
+            $rehosted = Metasync_Headless_Url_Builder::from_wp_url($permalink, $post->post_type);
+            if ($rehosted !== '') {
+                return $rehosted;
+            }
+        }
+
+        return $permalink;
+    }
+
+    /**
+     * The URL one document names itself by.
+     *
+     * Deliberately not the shared URL builder: a slash policy of `add` would
+     * rewrite the file-name route (/llms-full.txt/), and the builder exists to
+     * rehost object addresses, not file names. Under active headless the
+     * frontend serves the document, so the link names the frontend.
+     *
+     * @param string $filename llms.txt or llms-full.txt.
+     * @return string
+     */
+    protected function document_url($filename)
+    {
+        if (class_exists('Metasync_Headless_Config') && Metasync_Headless_Config::is_active()) {
+            $frontend = Metasync_Headless_Config::get_frontend_domain();
+            if ($frontend !== '') {
+                return rtrim($frontend, '/') . '/' . ltrim($filename, '/');
+            }
+        }
+
+        return site_url('/' . ltrim($filename, '/'));
+    }
+
+    /**
+     * Drop the cached documents when the headless settings change.
+     *
+     * A change to the flag, the frontend domain, the slash policy or the path
+     * prefixes rewrites every URL a cached document carries. Leaving the cache
+     * in place would keep serving the old host until the TTL lapses — in
+     * either direction: backend URLs on a headless site, frontend URLs after
+     * the mode is switched back off.
+     *
+     * @param mixed $old_value Previous whole plugin options.
+     * @param mixed $new_value New whole plugin options.
+     */
+    public function invalidate_on_headless_change($old_value, $new_value)
+    {
+        $before = is_array($old_value) && isset($old_value['headless']) && is_array($old_value['headless'])
+            ? $old_value['headless']
+            : [];
+        $after = is_array($new_value) && isset($new_value['headless']) && is_array($new_value['headless'])
+            ? $new_value['headless']
+            : [];
+
+        if ($this->headless_settings_differ($before, $after)) {
+            $this->invalidate_cache();
+
+            // The config memo was populated from the pre-write value, so a
+            // regeneration later in this request would build URLs for the old
+            // host and cache them again. Mirrors the sitemap generator.
+            if (class_exists('Metasync_Headless_Config')) {
+                Metasync_Headless_Config::flush();
+            }
+        }
+    }
+
+    /**
+     * The first write of the shared plugin options counts as a change too.
+     *
+     * @param string $option Option name.
+     * @param mixed  $value  New whole plugin options.
+     */
+    public function invalidate_on_headless_add($option, $value)
+    {
+        $this->invalidate_on_headless_change([], $value);
+    }
+
+    /**
+     * Did the headless block of the plugin options change?
+     *
+     * Compared through the config class's own normaliser, so a form that
+     * rewrites the same values in a different key order, or stores '1' where
+     * true was stored, is not a change. When the config class is missing (an
+     * update window) the safe answer is "changed": dropping a cache is
+     * recoverable, serving a document under the wrong host is not.
+     *
+     * @param array $before Previous headless settings.
+     * @param array $after  New headless settings.
+     * @return bool
+     */
+    private function headless_settings_differ($before, $after)
+    {
+        if (!class_exists('Metasync_Headless_Config')) {
+            return true;
+        }
+
+        // Loose on purpose: the same configuration written by different forms
+        // ('1' where true was stored, keys in another order) must compare as
+        // unchanged, and loose array equality is exactly that comparison.
+        return Metasync_Headless_Config::normalize($before) != Metasync_Headless_Config::normalize($after); // phpcs:ignore Universal.Operators.StrictComparisons.LooseNotEqual -- order-insensitive, coercion-intentional settings compare
     }
 
     /**
@@ -274,10 +642,13 @@ class Metasync_Llms_Txt_Generator
     /**
      * Fetch posts that should appear in the listing.
      *
+     * Protected so a test double can substitute the query without depending
+     * on the ambient WP_Query stub.
+     *
      * @param array $settings
      * @return WP_Post[]
      */
-    private function query_posts($settings)
+    protected function query_posts($settings)
     {
         $post_types = !empty($settings['post_types']) && is_array($settings['post_types'])
             ? $settings['post_types']
@@ -298,6 +669,10 @@ class Metasync_Llms_Txt_Generator
         $args = [
             'post_type'      => $post_types,
             'post_status'    => 'publish',
+            // A password-protected post is published but not publicly
+            // readable; it must never appear in an anonymously readable
+            // document, in the listing or in the full markdown variant.
+            'has_password'   => false,
             'posts_per_page' => $max_posts,
             'orderby'        => 'modified',
             'order'          => 'DESC',
@@ -332,7 +707,7 @@ class Metasync_Llms_Txt_Generator
      * @param array $settings
      * @return WP_Post[]
      */
-    private function query_posts_full($settings)
+    protected function query_posts_full($settings)
     {
         $override = $settings;
         $max = isset($settings['max_posts_full']) ? (int) $settings['max_posts_full'] : 25;
@@ -350,10 +725,13 @@ class Metasync_Llms_Txt_Generator
      * Resolve the description for a post using the documented priority:
      *   _metasync_seo_desc → _metasync_otto_description → manual excerpt → auto excerpt.
      *
+     * Protected for the same reason as query_posts(): a test double can
+     * substitute the storage reads.
+     *
      * @param WP_Post $post
      * @return string
      */
-    private function resolve_description($post)
+    protected function resolve_description($post)
     {
         $desc = get_post_meta($post->ID, '_metasync_seo_desc', true);
         if (!empty($desc)) {

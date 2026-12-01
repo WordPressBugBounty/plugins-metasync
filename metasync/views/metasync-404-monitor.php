@@ -593,6 +593,43 @@ if (!defined('ABSPATH')) {
 		transform: translateY(0) !important;
 	}
 
+	/* Scoped to the 404 Monitor form ID so these rules cannot leak to the Redirections tab:
+	   let the search container and input shrink on 1280-1368px desktop widths while
+	   clearing WordPress core's float:right and 6px left margin on the submit button. */
+	[id="404-monitor-form"] .tablenav .alignright {
+		float: none !important;
+		flex: 1 1 auto !important;
+		min-width: 0 !important;
+		max-width: 100% !important;
+		justify-content: flex-end !important;
+	}
+
+	[id="404-monitor-form"] .tablenav p.search-box {
+		float: none !important;
+		flex: 1 1 auto !important;
+		min-width: 0 !important;
+		width: 100% !important;
+		max-width: 100% !important;
+	}
+
+	[id="404-monitor-form"] .tablenav p.search-box input[type="search"],
+	[id="404-monitor-form"] .tablenav #monitor-search-input {
+		float: none !important;
+		flex: 1 1 auto !important;
+		min-width: 0 !important;
+		width: auto !important;
+		max-width: 100% !important;
+		box-sizing: border-box !important;
+	}
+
+	[id="404-monitor-form"] .tablenav p.search-box input[type="submit"],
+	[id="404-monitor-form"] .tablenav #monitor-search-submit {
+		float: none !important;
+		flex: 0 0 auto !important;
+		min-width: max-content !important;
+		margin: 0 !important;
+	}
+
 	/* Item count styling - fixed alignment */
 	.wrap .tablenav .displaying-num {
 		color: var(--dashboard-text-primary) !important;

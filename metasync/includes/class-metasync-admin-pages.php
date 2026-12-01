@@ -38,6 +38,126 @@ class Metasync_Admin_Pages
         return self::$instance;
     }
 
+    /**
+     * The dashboard Color Palette card definition: CSS variable name to
+     * label, hint and the shipped dark/light default hex values.
+     *
+     * Single source for the form rendering, its Reset-to-defaults buttons,
+     * and any code that must tell a customized palette from the shipped one.
+     *
+     * @return array<string, array{label: string, hint: string, dark: string, light: string}>
+     */
+    public static function palette_fields(): array
+    {
+        return array(
+            'dashboard-bg' => array(
+                'label' => 'Background',
+                'hint'  => 'Main page background behind all content',
+                'dark'  => '#0f1419',
+                'light' => '#f8f9fa',
+            ),
+            'dashboard-card-bg' => array(
+                'label' => 'Card Background',
+                'hint'  => 'Background of cards, panels, and content boxes',
+                'dark'  => '#1a1f26',
+                'light' => '#ffffff',
+            ),
+            'dashboard-card-hover' => array(
+                'label' => 'Card Hover',
+                'hint'  => 'Card background when you hover over it',
+                'dark'  => '#222831',
+                'light' => '#f1f3f5',
+            ),
+            'dashboard-text-primary' => array(
+                'label' => 'Primary Text',
+                'hint'  => 'Headings, body text, and main content',
+                'dark'  => '#ffffff',
+                'light' => '#1a1f26',
+            ),
+            'dashboard-text-secondary' => array(
+                'label' => 'Secondary Text',
+                'hint'  => 'Descriptions, hints, and less important text',
+                'dark'  => '#9ca3af',
+                'light' => '#6b7280',
+            ),
+            'dashboard-accent' => array(
+                'label' => 'Accent Color',
+                'hint'  => 'Buttons, links, and highlighted elements',
+                'dark'  => '#3b82f6',
+                'light' => '#3b82f6',
+            ),
+            'dashboard-accent-hover' => array(
+                'label' => 'Accent Hover',
+                'hint'  => 'Buttons and links when hovered',
+                'dark'  => '#2563eb',
+                'light' => '#2563eb',
+            ),
+            'dashboard-success' => array(
+                'label' => 'Success',
+                'hint'  => 'Success messages, connected status, positive indicators',
+                'dark'  => '#10b981',
+                'light' => '#10b981',
+            ),
+            'dashboard-warning' => array(
+                'label' => 'Warning',
+                'hint'  => 'Warning alerts and caution indicators',
+                'dark'  => '#f59e0b',
+                'light' => '#f59e0b',
+            ),
+            'dashboard-error' => array(
+                'label' => 'Error',
+                'hint'  => 'Error messages and critical alerts',
+                'dark'  => '#ef4444',
+                'light' => '#ef4444',
+            ),
+            'dashboard-border' => array(
+                'label' => 'Border',
+                'hint'  => 'Card borders, dividers, and separators',
+                'dark'  => '#374151',
+                'light' => '#e5e7eb',
+            ),
+            'dashboard-gradient-primary-from' => array(
+                'label' => 'Button Gradient Start',
+                'hint'  => 'Left/top color of buttons, save bars, and active tabs',
+                'dark'  => '#667eea',
+                'light' => '#667eea',
+            ),
+            'dashboard-gradient-primary-to' => array(
+                'label' => 'Button Gradient End',
+                'hint'  => 'Right/bottom color of buttons, save bars, and active tabs',
+                'dark'  => '#764ba2',
+                'light' => '#764ba2',
+            ),
+            'dashboard-gradient-accent-from' => array(
+                'label' => 'Accent Gradient Start',
+                'hint'  => 'Left/top color of secondary badges and highlight bars',
+                'dark'  => '#f093fb',
+                'light' => '#f093fb',
+            ),
+            'dashboard-gradient-accent-to' => array(
+                'label' => 'Accent Gradient End',
+                'hint'  => 'Right/bottom color of secondary badges and highlight bars',
+                'dark'  => '#f5576c',
+                'light' => '#f5576c',
+            ),
+        );
+    }
+
+    /**
+     * The shipped dashboard palette values, keyed by theme then CSS variable.
+     *
+     * @return array<string, array<string, string>>
+     */
+    public static function default_color_palette(): array
+    {
+        $themes = array('dark' => array(), 'light' => array());
+        foreach (self::palette_fields() as $var_name => $field) {
+            $themes['dark'][$var_name] = $field['dark'];
+            $themes['light'][$var_name] = $field['light'];
+        }
+        return $themes;
+    }
+
     // ------------------------------------------------------------------
     //  Dashboard iframe (~200 lines)
     // ------------------------------------------------------------------
@@ -776,98 +896,7 @@ class Metasync_Admin_Pages
                         $dark_colors  = isset($color_palette['dark']) && is_array($color_palette['dark']) ? $color_palette['dark'] : array();
                         $light_colors = isset($color_palette['light']) && is_array($color_palette['light']) ? $color_palette['light'] : array();
 
-                        $palette_fields = array(
-                            'dashboard-bg' => array(
-                                'label' => 'Background',
-                                'hint'  => 'Main page background behind all content',
-                                'dark'  => '#0f1419',
-                                'light' => '#f8f9fa',
-                            ),
-                            'dashboard-card-bg' => array(
-                                'label' => 'Card Background',
-                                'hint'  => 'Background of cards, panels, and content boxes',
-                                'dark'  => '#1a1f26',
-                                'light' => '#ffffff',
-                            ),
-                            'dashboard-card-hover' => array(
-                                'label' => 'Card Hover',
-                                'hint'  => 'Card background when you hover over it',
-                                'dark'  => '#222831',
-                                'light' => '#f1f3f5',
-                            ),
-                            'dashboard-text-primary' => array(
-                                'label' => 'Primary Text',
-                                'hint'  => 'Headings, body text, and main content',
-                                'dark'  => '#ffffff',
-                                'light' => '#1a1f26',
-                            ),
-                            'dashboard-text-secondary' => array(
-                                'label' => 'Secondary Text',
-                                'hint'  => 'Descriptions, hints, and less important text',
-                                'dark'  => '#9ca3af',
-                                'light' => '#6b7280',
-                            ),
-                            'dashboard-accent' => array(
-                                'label' => 'Accent Color',
-                                'hint'  => 'Buttons, links, and highlighted elements',
-                                'dark'  => '#3b82f6',
-                                'light' => '#3b82f6',
-                            ),
-                            'dashboard-accent-hover' => array(
-                                'label' => 'Accent Hover',
-                                'hint'  => 'Buttons and links when hovered',
-                                'dark'  => '#2563eb',
-                                'light' => '#2563eb',
-                            ),
-                            'dashboard-success' => array(
-                                'label' => 'Success',
-                                'hint'  => 'Success messages, connected status, positive indicators',
-                                'dark'  => '#10b981',
-                                'light' => '#10b981',
-                            ),
-                            'dashboard-warning' => array(
-                                'label' => 'Warning',
-                                'hint'  => 'Warning alerts and caution indicators',
-                                'dark'  => '#f59e0b',
-                                'light' => '#f59e0b',
-                            ),
-                            'dashboard-error' => array(
-                                'label' => 'Error',
-                                'hint'  => 'Error messages and critical alerts',
-                                'dark'  => '#ef4444',
-                                'light' => '#ef4444',
-                            ),
-                            'dashboard-border' => array(
-                                'label' => 'Border',
-                                'hint'  => 'Card borders, dividers, and separators',
-                                'dark'  => '#374151',
-                                'light' => '#e5e7eb',
-                            ),
-                            'dashboard-gradient-primary-from' => array(
-                                'label' => 'Button Gradient Start',
-                                'hint'  => 'Left/top color of buttons, save bars, and active tabs',
-                                'dark'  => '#667eea',
-                                'light' => '#667eea',
-                            ),
-                            'dashboard-gradient-primary-to' => array(
-                                'label' => 'Button Gradient End',
-                                'hint'  => 'Right/bottom color of buttons, save bars, and active tabs',
-                                'dark'  => '#764ba2',
-                                'light' => '#764ba2',
-                            ),
-                            'dashboard-gradient-accent-from' => array(
-                                'label' => 'Accent Gradient Start',
-                                'hint'  => 'Left/top color of secondary badges and highlight bars',
-                                'dark'  => '#f093fb',
-                                'light' => '#f093fb',
-                            ),
-                            'dashboard-gradient-accent-to' => array(
-                                'label' => 'Accent Gradient End',
-                                'hint'  => 'Right/bottom color of secondary badges and highlight bars',
-                                'dark'  => '#f5576c',
-                                'light' => '#f5576c',
-                            ),
-                        );
+                        $palette_fields = self::palette_fields();
                         ?>
 
                         <!-- Theme tabs -->

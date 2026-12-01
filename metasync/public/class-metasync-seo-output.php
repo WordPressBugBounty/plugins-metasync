@@ -997,6 +997,16 @@ class Metasync_Seo_Output
 
 	/**
 	 * Add openingHours from the parallel days[] / times[] arrays.
+	 *
+	 * Emits valid schema.org openingHours strings ("Tu 09:00-12:00"): two-letter
+	 * day codes and zero-padded HH:MM-HH:MM ranges. Days and times are paired
+	 * by row index, so repeated days (e.g. a mid-day break expressed as two
+	 * Tuesday rows) are preserved, and a skipped row never shifts later pairs.
+	 * Rows with an unknown day or a malformed time are skipped. The legacy
+	 * 'Tuseday' value stored by older versions is mapped to 'Tu'.
+	 *
+	 * @param array $entity  JSON-LD entity (by reference).
+	 * @param array $options Saved localseo options.
 	 */
 	private function local_business_add_hours(&$entity, $options)
 	{
@@ -1006,13 +1016,62 @@ class Metasync_Seo_Output
 			return;
 		}
 
+		$day_map = array(
+			'monday'    => 'Mo',
+			'tuesday'   => 'Tu',
+			'tuseday'   => 'Tu', // Legacy typo stored by older versions.
+			'wednesday' => 'We',
+			'thursday'  => 'Th',
+			'friday'    => 'Fr',
+			'saturday'  => 'Sa',
+			'sunday'    => 'Su',
+			'mo'        => 'Mo',
+			'tu'        => 'Tu',
+			'we'        => 'We',
+			'th'        => 'Th',
+			'fr'        => 'Fr',
+			'sa'        => 'Sa',
+			'su'        => 'Su',
+		);
+
 		$hours = array();
 		foreach ($days as $i => $day) {
 			$time = $times[$i] ?? '';
-			if ($day === '' || $time === '') {
+			if (!is_string($day) || !is_string($time)) {
 				continue;
 			}
-			$hours[] = $day . ' ' . $time;
+
+			$day_key = strtolower(trim($day));
+			if (!isset($day_map[$day_key])) {
+				continue;
+			}
+
+			if (!preg_match('/^\s*(\d{1,2}):([0-5]\d)\s*-\s*(\d{1,2}):([0-5]\d)\s*$/', $time, $m)) {
+				continue;
+			}
+			$open_h  = (int) $m[1];
+			$close_h = (int) $m[3];
+			$open_m  = (int) $m[2];
+			$close_m = (int) $m[4];
+			// Hour 24 is only valid as a "24:00" close (end of day); anything
+			// else with hour 24 is not a real time. Google's documented
+			// patterns use 23:59 for all-day openings, so a 24:00 close is
+			// emitted as 23:59 rather than "24:00".
+			if ($open_h > 24 || $close_h > 24) {
+				continue;
+			}
+			if ($open_h === 24) {
+				continue;
+			}
+			if ($close_h === 24 && $close_m > 0) {
+				continue;
+			}
+			if ($close_h === 24) {
+				$close_h = 23;
+				$close_m = 59;
+			}
+
+			$hours[] = sprintf('%s %02d:%02d-%02d:%02d', $day_map[$day_key], $open_h, $open_m, $close_h, $close_m);
 		}
 
 		if (!empty($hours)) {

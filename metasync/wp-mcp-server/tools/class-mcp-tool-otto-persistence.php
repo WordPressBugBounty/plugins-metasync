@@ -177,17 +177,21 @@ class MCP_Tool_Update_Otto_Persistence_Settings extends MCP_Tool_Base {
 
     /**
      * Coerce a value to boolean with flexible input handling
+     *
+     * Delegates to the parser shared with the OTTO persistence REST routes so
+     * both surfaces accept exactly the same value forms. Unrecognized values
+     * throw instead of silently coercing: a value the caller meant as "off"
+     * must never come back as the wrong boolean.
      */
     private function coerce_bool($value) {
-        if (is_bool($value)) {
-            return $value;
+        $parsed = Metasync_Otto_Persistence_Settings::parse_bool($value);
+
+        if ($parsed === null) {
+            throw new Exception(
+                'Unrecognized boolean value ' . (is_scalar($value) ? var_export($value, true) : gettype($value)) . '. Use true/false, 1/0, yes/no, or on/off.' // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- JSON-RPC error payload, JSON-encoded on output, never rendered as HTML; escaping here would corrupt message bytes
+            );
         }
-        if (is_string($value)) {
-            return in_array(strtolower($value), ['true', '1', 'yes', 'on'], true);
-        }
-        if (is_numeric($value)) {
-            return (bool) $value;
-        }
-        return filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) ?? false;
+
+        return $parsed;
     }
 }

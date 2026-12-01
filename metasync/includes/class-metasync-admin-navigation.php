@@ -190,6 +190,11 @@ class Metasync_Admin_Navigation
                 $data['show_logo'] = true;
                 $data['url']       = $single;
             } elseif (!$is_whitelabel) {
+                // A flagged site showing no logo is a deliberate white-label
+                // presentation (vendor brand hidden); the bundled default is
+                // for unflagged sites, including any whose white-label
+                // branding was fully cleared (the clear turns the flag off,
+                // which is what restores this default).
                 $data['show_logo']  = true;
                 $data['url']        = plugin_dir_url(dirname(__FILE__)) . 'assets/images/searchatlas-logo.svg';
                 $data['is_default'] = true;

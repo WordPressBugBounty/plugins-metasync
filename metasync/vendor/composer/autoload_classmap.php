@@ -311,6 +311,8 @@ return array(
     'Test_Compatibility_Guard' => $baseDir . '/code-minification/tests/Test_Compatibility_Guard.php',
     'Test_JS_Defer_Delay' => $baseDir . '/code-minification/tests/Test_JS_Defer_Delay.php',
     'Test_JS_Minifier' => $baseDir . '/code-minification/tests/Test_JS_Minifier.php',
+    'Test_JS_Minifier_Hardening' => $baseDir . '/code-minification/tests/Test_JS_Minifier_Hardening.php',
+    'Test_Minification_Cache' => $baseDir . '/code-minification/tests/Test_Minification_Cache.php',
     'Test_Minification_Settings' => $baseDir . '/code-minification/tests/Test_Minification_Settings.php',
     'WPConfigAnchorNotFoundException' => $baseDir . '/MetaSyncDebug.php',
     'WPConfigFileEmptyException' => $baseDir . '/MetaSyncDebug.php',

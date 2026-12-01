@@ -572,6 +572,19 @@ body.otto-preview-active .metasync-otto-debug-bar {
 	padding: 60px 20px;
 }
 
+.otto-debug-empty {
+	padding: 60px 20px;
+	text-align: center;
+	color: #646970;
+}
+
+.otto-debug-empty strong {
+	display: block;
+	margin-bottom: 8px;
+	color: #2c3338;
+	font-size: 16px;
+}
+
 /* Debug Tray Footer with Toggle */
 .otto-debug-tray-footer {
 	background: #f5f5f5;

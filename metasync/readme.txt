@@ -4,7 +4,7 @@ Tags: seo, ai seo, otto, otto seo, schema
 Requires at least: 6.3
 Tested up to: 7.1
 Requires PHP: 8.1
-Stable tag: 2.7.8
+Stable tag: 2.7.9
 License: GPL v3
 License URI: https://www.gnu.org/licenses/gpl-3.0.txt
 
@@ -63,6 +63,9 @@ Search Atlas is a companion plugin for the Search Atlas platform, an external se
 ### Usage analytics (optional, off by default)
 The plugin can send limited usage analytics to Search Atlas so we can see which features are used and find problems. It is off until a site administrator clicks "Allow" in the admin notice, and it can be turned off anytime in Settings. When on, events are sent to a PostHog analytics instance hosted by Search Atlas (posthog.internal.searchatlas.com). The data includes your site URL, plugin version, WordPress and PHP versions, the user's role, and feature usage, linked to a hashed site ID. We do not collect passwords, API keys, post content, names, or email addresses. This data is covered by the Search Atlas [Privacy Policy](https://searchatlas.com/privacy-policy/).
 
+### Visitor analytics (per site, off by default)
+When OTTO Visitor Analytics is switched on for your site in Search Atlas, the plugin adds a small analytics script from Search Atlas (dashboard.searchatlas.com) to your public pages. It measures real visitor traffic so OTTO can report on it, and depending on your settings it can include session replay and heatmaps. The script handles visitor consent, Global Privacy Control and Do Not Track signals itself, and it is not added for logged-in users who can edit posts, such as administrators and editors. The plugin itself does not read or store visitor data. You can switch visitor analytics off anytime in Search Atlas, and the script stops being added to your pages. This data is covered by the Search Atlas [Privacy Policy](https://searchatlas.com/privacy-policy/).
+
 ### Error and performance reports (always on)
 To help us find and fix bugs, the plugin automatically sends error and performance reports to Search Atlas. When the plugin hits a PHP error, or runs slowly, it sends the error message, performance timings, the plugin, WordPress and PHP versions, and the site address to a Sentry error-tracking service hosted by Search Atlas (wordpress.telemetry.infra.searchatlas.com). These reports are not optional and are separate from the usage analytics above. We do not collect passwords, API keys, post content, names, or email addresses. This data is covered by the Search Atlas [Privacy Policy](https://searchatlas.com/privacy-policy/).
 
@@ -113,6 +116,26 @@ Yes. The 404 Monitor logs every not-found URL with hit counts and suggests redir
 2.7.4 protects the plugin authorization token, reports lost connections only after repeated failures, and makes REST publishing, imports and OTTO link handling more reliable. Update for the latest security and stability improvements.
 
 == Changelog ==
+= 2.7.9 =
+* Fix: The JavaScript minifier now uses a literal-aware scanner that preserves valid code across strings, comments, line endings, statement boundaries and escaped content
+* Fix: JavaScript minification hardening prevents corruption in additional valid syntax and keeps minified output parseable and behaviorally equivalent
+* Fix: Single-URL Hummingbird cache purges are scoped to the requested URL path without wiping unrelated cache entries
+* Fix: Local Business phone repeater rows preserve duplicate contact types by pairing rows by position during save
+* Fix: Local Business opening hours now handle repeated days, Tuesday values and schema.org output correctly
+* Fix: WooCommerce Product schema ownership prevents duplicate Product schema when WooCommerce owns the product output
+* Fix: MCP Sync Log rollback restores schema, term and term-meta changes using the correct stored keys
+* Fix: Robots.txt writes now report an error when the physical file cannot be written instead of reporting false success
+* Fix: OTTO persistence settings now parse boolean values strictly across REST and MCP, including correct handling of no and off
+* Improvement: The OTTO comparison sheet now shows a clear empty state when no suggestions are available
+* Fix: White-label settings restore the default Search Atlas branding when white-label fields are cleared
+* Improvement: Indexation Control wording now clearly describes the archive-disallow settings
+* Fix: The 404 Monitor search control remains usable at affected desktop widths
+* Fix: Schema settings checkboxes persist both checked and unchecked values correctly
+* Fix: MCP term metadata listing honors descending order for non-ID fields and preserves pagination behavior
+* Improvement: Changes Log records cleanup events for empty structured data, image alt text and headings
+* Improvement: The plugin package no longer ships unused WordPress.org listing screenshots
+* Improvement: Headless sites can serve llms.txt and llms-full.txt through REST and WPGraphQL
+
 = 2.7.8 =
 * Fix: Sync History duplicate detection uses the site-local clock and the operation key, so valid entries are no longer dropped when local time disagrees with UTC
 * Fix: The MCP missing-meta finder applies result limits after filtering, so "any" and typed filters return complete results, and the query is much faster on large sites
