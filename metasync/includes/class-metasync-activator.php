@@ -40,6 +40,32 @@ class Metasync_Activator
 	 const IMPORT_RETRY_BACKOFF_SECONDS = 3600;
 
 	/**
+	 * Import error codes caused by a temporary condition rather than the
+	 * file content. The file does not need to be changed; the import is
+	 * retried automatically once the backoff has elapsed.
+	 *
+	 * @var string[]
+	 */
+	 const TRANSIENT_IMPORT_ERRORS = array('recovery_lock_busy', 'recovery_api_unavailable');
+
+	/**
+	 * Import error codes caused by the file content. Editing the file changes
+	 * its hash, which bypasses the backoff so the next admin page load
+	 * retries the import immediately.
+	 *
+	 * @var string[]
+	 */
+	 const CONTENT_IMPORT_ERRORS = array('json_invalid', 'json_structure_invalid', 'branding_field_invalid');
+
+	/**
+	 * Import error codes that usually need a server-side permission or
+	 * configuration correction before the next retry.
+	 *
+	 * @var string[]
+	 */
+	 const ENVIRONMENT_IMPORT_ERRORS = array('json_read_failed', 'plugin_file_unreadable', 'plugin_header_write_failed');
+
+	/**
 	 * The white-label settings whose values are mirrored into the
 	 * metasync.php plugin header.
 	 *
@@ -96,6 +122,9 @@ class Metasync_Activator
 		'metasync_host_blocking_check',
 		'metasync_host_blocking_weekly_check',
 		'metasync_sitemap_entries_rebuild',
+		// IndexNow auto-submit: one single event per saved URL, so deactivation
+		// must sweep them all (wp_unschedule_hook clears every args variant).
+		'metasync_bing_indexnow_submit_event',
 	];
 
 	/**
@@ -404,6 +433,26 @@ class Metasync_Activator
 	 */
 
 	/**
+	 * Human-readable description of when the backoff-gated automatic retry
+	 * of a failed White Label import will happen.
+	 *
+	 * @param int|string $failed_at Unix timestamp of the failed import.
+	 * @return string
+	 */
+	private static function get_import_retry_wait_text($failed_at)
+	{
+		$remaining = ((int) $failed_at + self::IMPORT_RETRY_BACKOFF_SECONDS) - time();
+		if ($remaining <= 0) {
+			return 'on the next admin page load';
+		}
+		$minutes = (int) max(1, ceil($remaining / 60));
+		if ($minutes === 1) {
+			return 'in about 1 minute';
+		}
+		return 'in about ' . $minutes . ' minutes';
+	}
+
+	/**
 	 * Admin notice for a White Label JSON import that keeps failing.
 	 * Registered from metasync_check_whitelabel_on_admin(); the state is set
 	 * by check_whitelabel_settings_update() when an import fails.
@@ -420,31 +469,55 @@ class Metasync_Activator
 			return;
 		}
 		$reasons = array(
-			'json_read_failed' => 'the file could not be read',
-			'json_invalid' => 'the file is not valid JSON',
-			'json_structure_invalid' => 'the file structure is invalid',
-			'plugin_file_unreadable' => 'metasync.php could not be read',
-			'branding_field_invalid' => 'the white-label branding values are not valid',
-			'plugin_header_write_failed' => 'the plugin file headers could not be updated (is metasync.php writable?)',
-			'recovery_lock_busy' => 'another password operation was in progress',
-			'recovery_api_unavailable' => 'the plugin files changed mid-update; the import will retry automatically',
+			'json_read_failed' => 'the settings package could not be read',
+			'json_invalid' => 'the settings package is not valid',
+			'json_structure_invalid' => 'the settings package format is not supported',
+			'plugin_file_unreadable' => 'the settings could not be applied',
+			'branding_field_invalid' => 'some settings are invalid',
+			'plugin_header_write_failed' => 'the settings could not be applied',
+			'recovery_lock_busy' => 'the import is temporarily unavailable',
+			'recovery_api_unavailable' => 'the import is temporarily unavailable',
 			'options_write_failed' => 'the settings could not be saved',
-			'settings_file_delete_failed' => 'the imported settings file could not be deleted from the plugin directory (are the plugin files writable?)',
+			'settings_file_delete_failed' => 'the settings package could not be finalized',
 		);
-		$reason = isset($failure['error'], $reasons[$failure['error']]) ? $reasons[$failure['error']] : 'an unexpected error occurred';
+		$failure_error = isset($failure['error']) && is_string($failure['error']) ? $failure['error'] : '';
+		$reason = isset($reasons[$failure_error]) ? $reasons[$failure_error] : 'the import failed for an unexpected reason';
+		// The retry is backoff-gated per file hash (see
+		// check_whitelabel_settings_update()): only a changed file is retried
+		// at once, so the wording must match the failure type.
+		$error = $failure_error;
+		$wait = self::get_import_retry_wait_text($failure['failed_at']);
+		if (in_array($error, self::TRANSIENT_IMPORT_ERRORS, true)) {
+			$next_step = '. No action is needed right now. The import will retry automatically '
+				. $wait . '; reloading the page before then will not retry it.';
+		} elseif (in_array($error, self::CONTENT_IMPORT_ERRORS, true)) {
+			$next_step = '. Correct the settings package and upload the changed package, then reload this page to retry immediately. Otherwise, the import will retry automatically '
+				. $wait . '.';
+		} elseif ($error === 'settings_file_delete_failed') {
+			$next_step = '. Check the server file permissions and reload this page to try again.';
+		} elseif ($error === 'options_write_failed') {
+			$next_step = '. Check the server configuration or contact your hosting provider. The import will retry automatically '
+				. $wait . '; reloading the page before then will not retry it.';
+		} elseif (in_array($error, self::ENVIRONMENT_IMPORT_ERRORS, true)) {
+			$next_step = '. Check the server file permissions or contact your hosting provider. The import will retry automatically '
+				. $wait . '; reloading the page before then will not retry it.';
+		} else {
+			$next_step = '. The import will retry automatically '
+				. $wait . '; reloading the page before then will not retry it.';
+		}
 
 		// Field-specific detail for a content rejection: name the exact
 		// branding field so the package can be fixed rather than retried blind.
-		echo '<div class="notice notice-error"><p><strong>White Label settings import failed.</strong> '
-			. 'MetaSync could not import <code>whitelabel-settings.json</code>: ' . esc_html($reason)
-			. '. The import will be retried automatically; fix the file and reload to retry immediately.</p>';
+		echo '<div class="notice notice-error"><p><strong>Settings import failed.</strong> '
+			. 'The settings package could not be imported: ' . esc_html($reason)
+			. esc_html($next_step) . '</p>';
 		if (isset($failure['invalid_fields']) && is_array($failure['invalid_fields']) && !empty($failure['invalid_fields'])) {
 			echo '<ul style="margin: 8px 0 0 0; list-style: disc; padding-left: 20px;">';
 			foreach ($failure['invalid_fields'] as $message) {
 				echo '<li>' . esc_html((string) $message) . '</li>';
 			}
 			echo '</ul>';
-			echo '<p style="margin: 8px 0 0 0;">Allowed: single-line text (including valid Unicode) and http(s) URLs. Line breaks, control/invisible characters, comment-ending text, PHP tags, and non-http(s) URLs are rejected.</p>';
+			echo '<p style="margin: 8px 0 0 0;">Allowed: single-line text and http(s) URLs. Line breaks, invisible characters, code-like text, and unsupported URLs are rejected.</p>';
 		}
 		echo '</div>';
 	}

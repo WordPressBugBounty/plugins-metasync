@@ -301,6 +301,80 @@ class Metasync_Robots_Txt
     }
 
     /**
+     * Which storage the robots.txt read path is actually serving from.
+     *
+     * Mirrors the conditions the serving side applies, so the label cannot
+     * claim a source the site is not serving:
+     *
+     * - 'physical': a robots.txt file exists AND is readable. An unreadable
+     *   file (or a directory named robots.txt) is not 'physical', because
+     *   read_robots_file() falls through to virtual/default for it.
+     * - 'virtual': the virtual mode flag is on AND stored virtual content
+     *   exists — the same pair of gates serve_virtual_robots_txt() and
+     *   file_exists() require. Stored content without the flag (partial
+     *   write or manual option surgery) is deliberately NOT labeled
+     *   'virtual': /robots.txt serves the WordPress default in that state.
+     * - 'default': neither of the above; reading falls back to the
+     *   plugin-generated default content.
+     *
+     * Note the underlying read stays storage-first: read_robots_file()
+     * returns stored virtual bytes even when the mode flag is off (a
+     * recovery-friendly pre-existing behavior), so in that state callers
+     * see stored content labeled 'default'. Tool callers additionally
+     * surface 'none' on their does-not-exist branch, and 'provided' when
+     * validation runs on explicit content; both live outside this
+     * vocabulary.
+     *
+     * @return string 'physical', 'virtual' or 'default'.
+     */
+    public function get_content_source()
+    {
+        if (is_file($this->robots_file_path) && is_readable($this->robots_file_path)) {
+            return 'physical';
+        }
+
+        if ($this->database->is_virtual_mode() && false !== $this->database->get_virtual_content()) {
+            return 'virtual';
+        }
+
+        return 'default';
+    }
+
+    /**
+     * The robots.txt content MetaSync would serve for the storage it is on.
+     *
+     * read_robots_file() returns stored content verbatim, but the serving
+     * filter (serve_virtual_robots_txt) applies strip_disabled_sitemap_lines()
+     * to virtual content before it reaches crawlers, so a disabled XML
+     * sitemap can make the served file show fewer lines than raw storage.
+     * For the virtual branch — the only one served through the filter — this
+     * wrapper applies the same strip, so for a virtual-mode site the return
+     * value is byte-identical to what /robots.txt serves.
+     *
+     * Two documented caveats, both matching pre-existing read behavior:
+     * 'default' is the plugin's generated fallback, which WordPress core's
+     * own robots handler may render differently; and when virtual content is
+     * stored but the mode flag is off, the storage-first read still returns
+     * those bytes (get_content_source() explains why), labeled 'default'.
+     *
+     * @return string|WP_Error Served content, or error.
+     */
+    public function get_served_content()
+    {
+        $content = $this->read_robots_file();
+
+        if (is_wp_error($content)) {
+            return $content;
+        }
+
+        if ('virtual' === $this->get_content_source()) {
+            return $this->strip_disabled_sitemap_lines($content);
+        }
+
+        return $content;
+    }
+
+    /**
      * Outcome of the most recent write_robots_file() call.
      *
      * 'unchanged' means the content already matched the physical file, so nothing
@@ -649,6 +723,23 @@ class Metasync_Robots_Txt
     public function delete_backup($backup_id)
     {
         return $this->database->delete_backup($backup_id);
+    }
+
+    /**
+     * Whether a physical robots.txt file is present, independent of
+     * readability or virtual storage.
+     *
+     * Single source of truth for the file probe so tool responses never
+     * re-derive ABSPATH . 'robots.txt' themselves. Note this can be true
+     * while get_content_source() skips 'physical' (unreadable file), which
+     * is exactly the signal callers need: the file is there but not being
+     * served from.
+     *
+     * @return bool True when a physical robots.txt file is present.
+     */
+    public function has_physical_file()
+    {
+        return is_file($this->robots_file_path);
     }
 
     /**

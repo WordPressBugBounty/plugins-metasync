@@ -170,8 +170,10 @@
 			const $notice = $(this);
 			$notice.addClass('dashboard-notice-enhanced');
             
-			// Add close button
-			if (!$notice.find('.notice-dismiss').length) {
+			// Add close button, except for notices that already carry their
+			// own persistent dismiss link (update banner, feedback notice):
+			// an extra X here would only hide them for the current page load.
+			if (!$notice.find('.notice-dismiss').length && !$notice.find('a[href*="metasync_dismiss"]').length) {
 				$notice.append(`
                     <button type="button" class="notice-dismiss">
                         <span class="screen-reader-text">Dismiss this notice.</span>

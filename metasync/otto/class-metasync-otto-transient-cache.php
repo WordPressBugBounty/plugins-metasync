@@ -265,6 +265,36 @@ class Metasync_Otto_Transient_Cache {
             return $cached;
         }
 
+        # Step 1.1: deploy-transition promotion from the legacy key scheme.
+        #
+        # Before key normalization shipped, entries were hashed from the raw
+        # URL (rtrim + strtolower only). URLs whose canonical form differs —
+        # percent-encoded or non-ASCII slugs — would start this deploy fully
+        # cold, including their stale safety copy, so an API hiccup right
+        # after the update would drop OTTO from those pages instead of
+        # falling back to the stale copy. Read the legacy entry once and
+        # promote it, so the first post-deploy request behaves like a warm
+        # hit and no API budget is spent re-fetching what is already cached.
+        $legacy = $this->get_legacy_cache_keys($url);
+        if ($legacy !== null) {
+            $promoted = get_transient($legacy['transient']);
+            if ($promoted !== false) {
+                set_transient($keys['transient'], $promoted, Metasync_Otto_Config::get_otto_cache_ttl_seconds());
+                set_transient($keys['stale'], $promoted, self::STALE_TTL);
+                self::$cache_status[$cache_status_key] = $this->has_payload($promoted)
+                    ? 'HIT'
+                    : 'NO_SUGGESTIONS';
+                return $promoted;
+            }
+            # Live entry already gone; carry just the stale safety copy over
+            # so breaker/rate-limit fallbacks keep working, then fall through
+            # to the normal fetch path.
+            $legacy_stale = get_transient($legacy['stale']);
+            if ($legacy_stale !== false) {
+                set_transient($keys['stale'], $legacy_stale, self::STALE_TTL);
+            }
+        }
+
         # Step 1.5: circuit breaker.
         #
         # Checked BEFORE the rate limiter on purpose. can_make_api_call() increments
@@ -1264,6 +1294,264 @@ class Metasync_Otto_Transient_Cache {
     }
 
     /**
+     * Canonical form of a URL for every key the OTTO subsystem derives from
+     * a URL — the suggestion transient, the fetch lock, the stale copy, the
+     * admin/MCP clear path and the render-failure throttle all hash the
+     * return value of this method, so a normalization rule exists exactly
+     * once and the key builders cannot drift apart.
+     *
+     * Rules, in order:
+     *  1. Lowercase the scheme and host (the previous key format lowercased
+     *     the whole raw URL, so clean URLs keep their pre-existing keys and
+     *     caches survive a deploy unchanged). The PATH is lowercased after
+     *     decoding (rule 3), so an encoded uppercase escape (`%41bout`)
+     *     converges with the literal form instead of staying distinct. The
+     *     query and fragment keep their case: `?Token=AbC` and `?Token=abc`
+     *     are distinct resources to the OTTO API.
+     *  2. Drop an explicit port from the authority. `site.test:2`, `:443`
+     *     and the port-less form are the same page to OTTO; keeping the
+     *     port in the key let a single page be requested once per
+     *     Host-header port, every variant a cache miss that spent one of
+     *     the site's 10 API calls per minute — a budget-exhaustion vector
+     *     from nothing more than a crafted Host header.
+     *  3. Percent-decode the path and resolve dot segments. WordPress
+     *     dual-matches the raw and urldecoded request path in
+     *     WP::parse_request(), so `/a%62out/` IS the about page — and
+     *     sitemaps (what OTTO crawls, what the deploy webhook sends) emit
+     *     percent-encoded URLs for non-ASCII slugs. Decoding here — the
+     *     one key builder every consumer hashes through — keeps request
+     *     routes and webhook/warm/clear/MCP URLs on the same key. Query
+     *     strings and fragments are never decoded. A decoded `?` or `#`
+     *     (from `%3F`/`%23`) is re-encoded so an encoded delimiter stays a
+     *     distinct page from a real query/fragment.
+     *  4. Collapse repeated slashes in the path. `//about/` is 301-redirected
+     *     by redirect_canonical() only at template_redirect, long after
+     *     OTTO's `wp` hook has already spent an API call on the variant.
+     *  5. Trim the trailing slash (pre-existing rule, kept).
+     *
+     * @param string $url URL as built by a caller (request-derived, webhook, admin).
+     * @return string Canonical form; hash THIS for any OTTO cache key.
+     */
+    public static function normalize_cache_url($url) {
+        $url = (string) $url;
+
+        # Split the URL first so port stripping, path decoding and slash
+        # collapsing can only touch the authority and the path — never the
+        # scheme's own `//` separator. (~ delimiters: the pattern itself
+        # contains #.) The match is case-insensitive so an uppercase scheme
+        # still enters the canonical branch.
+        if (preg_match('~^(https?://)([^/?#]*)([/?#].*)?$~i', $url, $m)) {
+            # Lowercase AFTER extraction, and the path AFTER decoding (below):
+            # lowercasing the raw URL first would leave a decoded uppercase
+            # escape (`%41bout` -> `About`) permanently distinct from `about`.
+            $authority = strtolower(preg_replace('/:\d+$/', '', $m[2]));
+            $path      = array_key_exists(3, $m) ? (string) $m[3] : '';
+
+            # Canonicalize only the path segment: decode, resolve dots,
+            # collapse slashes. Anything from the first `?` or `#` on is
+            # preserved verbatim (never decoded, never rewritten).
+            $split  = preg_split('~([?#])~', $path, 2, PREG_SPLIT_DELIM_CAPTURE);
+            $pure   = self::canonicalize_path($split[0]);
+            # Decoding can only leave a literal `?` or `#` in the path when
+            # the input encoded one (`%3F`, `%23`). Kept raw they would make
+            # `/a%3Fb` hash identically to `/a?b` (path + query). Re-encode
+            # them so an encoded delimiter stays a distinct page.
+            $pure   = str_replace(['?', '#'], ['%3F', '%23'], $pure);
+            # Path case is folded on the decoded form — matches the route
+            # builder, so request and webhook keys always converge.
+            $pure   = strtolower($pure);
+            # The suffix (query/fragment) keeps its case verbatim: only the
+            # scheme, host and decoded path fold. Two URLs differing only in
+            # query-string case (`?Token=AbC` vs `?Token=abc`) are distinct
+            # resources to the OTTO API, so they must not share an entry.
+            $suffix = '';
+            for ($i = 1, $n = count($split); $i < $n; $i++) {
+                $suffix .= $split[$i];
+            }
+            $url = strtolower($m[1]) . $authority . $pure . $suffix;
+        } else {
+            $url = strtolower($url);
+        }
+
+        return rtrim($url, '/');
+    }
+
+    /**
+     * Canonical path form shared by every OTTO key/route builder:
+     * percent-decode, resolve dot segments, collapse repeated slashes.
+     * Trailing slash is preserved (callers decide what to do with it).
+     *
+     * @param string $path Path component only — no scheme, host, query or fragment.
+     * @return string Canonical path.
+     */
+    private static function canonicalize_path($path) {
+        $path = (string) rawurldecode($path);
+
+        $trailing_slash = substr($path, -1) === '/';
+        $segments       = [];
+        foreach (explode('/', $path) as $segment) {
+            if ($segment === '' || $segment === '.') {
+                continue;
+            }
+            if ($segment === '..') {
+                array_pop($segments);
+                continue;
+            }
+            $segments[] = $segment;
+        }
+        $path = '/' . implode('/', $segments);
+        if ($trailing_slash && $path !== '/') {
+            $path .= '/';
+        }
+
+        return $path;
+    }
+
+    /**
+     * Encode one decoded path segment for the outbound route (OTTO API url
+     * param + internal page fetch).
+     *
+     * rawurlencode() emits UPPERCASE percent-hex (`%C3%A9`), but WordPress
+     * builds permalinks and sitemaps with utf8_uri_encode(), which emits
+     * lowercase hex (`%c3%a9`). The OTTO API holds the sitemap form, so the
+     * route mirrors it: rawurlencode, then fold the escape hex to lowercase.
+     * Both forms decode to identical bytes, this just keeps the outbound
+     * string byte-identical to what the site itself publishes.
+     *
+     * @param string $segment Fully decoded path segment (no '/').
+     * @return string Encoded segment, lowercase percent-hex.
+     */
+    private static function encode_route_segment($segment) {
+        $encoded = rawurlencode((string) $segment);
+        $encoded = preg_replace_callback(
+            '/%[0-9A-F]{2}/',
+            static function ($m) {
+                return strtolower($m[0]);
+            },
+            $encoded
+        );
+        return $encoded;
+    }
+
+    /**
+     * Canonical URL of the current HTTP request for OTTO keying.
+     *
+     * NOT built from the raw Host header and raw request path: those echo
+     * whatever the client sent, so a page could be requested once per Host
+     * port (`site.test:2`, `:3`, ...) or per duplicate-slash path variant
+     * (`//about/`), each variant minting a fresh cache key and spending one
+     * of the site's per-minute OTTO API calls. The canonical form:
+     *
+     *  - origin from home_url() — the authority WordPress itself publishes
+     *    (sitemaps, canonical tags). A Host that is not the site's own can
+     *    then never reach the OTTO API as the page URL. Per-language
+     *    domains (WPML/Polylang) filter home_url() per request, so those
+     *    setups keep per-domain routes.
+     *  - path from REQUEST_URI with the query string dropped (suggestions
+     *    are canonical-URL based; cache-bypass tokens and UTM params never
+     *    change the content), canonicalized through the shared rules
+     *    (percent-decode, dot segments, slash collapse — see
+     *    canonicalize_path()) and then re-encoded per segment for the
+     *    outbound API url param and internal fetch. normalize_cache_url()
+     *    decodes on the key side, so request routes and webhook/warm/clear
+     *    URLs always land on the same key.
+     *
+     * Sites serving one install from several hostnames WITHOUT filtering
+     * home_url() can allowlist the extra hosts through the
+     * `metasync_otto_route_hosts` filter (array of hostnames, lowercase,
+     * no port); an allowlisted request host is used as the origin so each
+     * domain keeps its own cache entries.
+     *
+     * @return string|false Canonical absolute URL, or false outside an HTTP
+     *                       context (CLI, cron) where no route exists.
+     */
+    public static function current_request_url() {
+        if (empty($_SERVER['HTTP_HOST']) || empty($_SERVER['REQUEST_URI'])) {
+            return false;
+        }
+
+        # Path: drop the query string, then the shared canonical form (decode,
+        # dot-segments, slash collapse) — the same rules normalize_cache_url()
+        # applies, so the route this returns and every externally supplied URL
+        # (webhook, warm, clear, MCP) land on one key. The returned path is
+        # re-encoded per segment afterwards: it flows into the OTTO API url
+        # param and the internal fetch, and a decoded `&` or `#` would corrupt
+        # those, so only the key side keeps the decoded form.
+        $path = strtok(wp_unslash($_SERVER['REQUEST_URI']), '?') ?: '/';
+        $canonical = self::canonicalize_path($path);
+        # Fold path case to match the key side: the key is case-insensitive,
+        # so the first variant to miss would otherwise decide which casing
+        # the OTTO API sees (`/ABOUT/` vs `/about/`) while every variant
+        # shares the entry it writes. Sending the canonical (lowercase,
+        # WordPress-slug) form keeps the outbound URL, the internal fetch
+        # and the key one canonical URL. strtolower() is byte-wise and never
+        # touches multibyte UTF-8 slug bytes.
+        $canonical = strtolower($canonical);
+        $had_trailing = substr($canonical, -1) === '/';
+        $path = '/' . implode('/', array_filter(
+            array_map([self::class, 'encode_route_segment'], explode('/', trim($canonical, '/'))),
+            static function ($segment) {
+                return $segment !== '';
+            }
+        ));
+        if ($had_trailing && $path !== '/') {
+            $path .= '/';
+        }
+
+        # Request host reduced to a bare, lowercase hostname for comparison.
+        $request_host = strtolower(
+            preg_replace('/:\d+$/', '', (string) wp_unslash($_SERVER['HTTP_HOST']))
+        );
+
+        # Canonical origin from home_url(). A site genuinely served on a
+        # non-default port carries it in home_url(), so the port is part of
+        # the canonical authority — while an attacker-chosen port from the
+        # Host header is discarded with the rest of that header.
+        $home   = wp_parse_url(home_url('/'));
+        $scheme = (is_array($home) && !empty($home['scheme'])) ? strtolower((string) $home['scheme']) : 'http';
+        $host   = (is_array($home) && !empty($home['host'])) ? strtolower((string) $home['host']) : '';
+        $port   = (is_array($home) && !empty($home['port'])) ? (int) $home['port'] : 0;
+        # A scheme-default port in home_url() (`https://x.test:443`) is part
+        # of the canonical authority for the KEY, but repeating it in the
+        # outbound URL diverges from the permalink/sitemap form the OTTO API
+        # indexed — drop it, exactly like normalize_cache_url() does.
+        if (($scheme === 'https' && $port === 443) || ($scheme === 'http' && $port === 80)) {
+            $port = 0;
+        }
+        $port = $port > 0 ? ':' . $port : '';
+
+        if ($host === '') {
+            # home_url() unparseable (misconfigured site URL): no canonical
+            # origin exists, and echoing the client-controlled Host back
+            # into the OTTO API url param is the exact vector this helper
+            # removes. No route.
+            return false;
+        }
+
+        if ($request_host !== $host) {
+            $extra_hosts = apply_filters('metasync_otto_route_hosts', []);
+            $extra_hosts = is_array($extra_hosts)
+                ? array_map('strtolower', array_filter($extra_hosts, 'is_string'))
+                : [];
+            # Strip any port the operator included, so 'alt.example:8080'
+            # behaves as the documented 'alt.example' instead of silently
+            # never matching (request hosts are compared port-free).
+            $extra_hosts = array_map(
+                static function ($h) {
+                    return preg_replace('/:\d+$/', '', $h);
+                },
+                $extra_hosts
+            );
+
+            if (in_array($request_host, $extra_hosts, true)) {
+                return $scheme . '://' . $request_host . $path;
+            }
+        }
+
+        return $scheme . '://' . $host . $port . $path;
+    }
+
+    /**
      * PERFORMANCE OPTIMIZATION: Generate all cache keys at once
      * Reduces redundant URL normalization and MD5 hashing
      *
@@ -1271,8 +1559,8 @@ class Metasync_Otto_Transient_Cache {
      * @return array All cache keys ['transient', 'lock', 'stale', 'track']
      */
     private function get_cache_keys($url) {
-        # Normalize URL once (remove trailing slash, lowercase)
-        $normalized = rtrim(strtolower($url), '/');
+        # Normalize URL once (shared canonical form — see normalize_cache_url())
+        $normalized = self::normalize_cache_url($url);
         # Compute MD5 hash once
         $hash = md5($normalized);
         # Get site ID once
@@ -1285,6 +1573,32 @@ class Metasync_Otto_Transient_Cache {
             'lock'      => self::LOCK_PREFIX . $site_id . '_' . $hash,
             'stale'     => self::STALE_PREFIX . $site_id . '_' . $hash,
             'track'     => 'otto_' . $site_id . '_' . $hash,
+        ];
+    }
+
+    /**
+     * Cache keys under the PRE-normalization scheme, for the deploy-
+     * transition promotion in get_suggestions().
+     *
+     * The legacy scheme hashed rtrim(strtolower($url), '/') — the raw URL
+     * with no percent-decoding, dot-segment resolution or slash collapse.
+     * Returns null when both schemes hash the same string (every clean
+     * ASCII URL), so the promotion path costs nothing on the common case.
+     *
+     * @param string $url The page URL as supplied by the caller.
+     * @return array|null ['transient', 'stale'] legacy keys, or null.
+     */
+    private function get_legacy_cache_keys($url) {
+        $legacy_normalized = rtrim(strtolower((string) $url), '/');
+        if ($legacy_normalized === self::normalize_cache_url($url)) {
+            return null;
+        }
+        $hash    = md5($legacy_normalized);
+        $site_id = is_multisite() ? get_current_blog_id() : 0;
+
+        return [
+            'transient' => self::TRANSIENT_PREFIX . $site_id . '_' . $hash,
+            'stale'     => self::STALE_PREFIX . $site_id . '_' . $hash,
         ];
     }
 
@@ -1421,10 +1735,13 @@ class Metasync_Otto_Transient_Cache {
             ];
         }
         
-        # Normalize URL for transient key (matches get_transient_key)
-        $normalized = rtrim(strtolower($url), '/');
+        # Normalize URL for transient key: MUST go through the same
+        # normalize_cache_url() as get_cache_keys(), so a URL supplied by an
+        # admin or webhook with a port or duplicated slashes still clears
+        # the entries the render path actually wrote under.
+        $normalized = self::normalize_cache_url($url);
         $site_id = is_multisite() ? get_current_blog_id() : 0;
-        
+
         # Use the same normalization as get_cache_keys() for all three keys.
         # Previously lock/stale used raw $url (no normalization), which generated
         # different hashes than the actual keys — they were never actually deleted.

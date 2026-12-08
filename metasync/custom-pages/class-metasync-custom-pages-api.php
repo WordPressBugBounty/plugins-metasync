@@ -23,6 +23,65 @@ class Metasync_Custom_Pages_API
 	private const NAMESPACE = 'metasync/v1';
 
 	/**
+	 * File extensions allowed inside an imported LPS bundle.
+	 *
+	 * Static web assets only. The previous extension BLOCKLIST could never be
+	 * complete — every executable extension a host's handler maps (.php8, .pht,
+	 * .phps, host-specific mappings, …) had to be enumerated ahead of time — so
+	 * the import accepts ONLY the types a static bundle actually contains.
+	 * Anything else is rejected with zip_unsafe_entry.
+	 *
+	 * The media / subtitle / document tail (wav, vtt, md, csv, …) is deliberate:
+	 * the pre-allowlist blocklist legitimately imported those types, so legacy
+	 * bundles that shipped them must keep importing — the allowlist may only
+	 * add restrictions for executable/script/server-config extensions
+	 * (LPS_EVIL_EXT_PATTERN), never for assets the released gate accepted.
+	 * That includes a generic final ".ini" (config.ini, desktop.ini): it is in
+	 * the list, with the user.ini/.user.ini basenames rejected explicitly in
+	 * lps_zip_entry_name_is_unsafe() (the actual PHP user_ini.filename threat).
+	 */
+	private const LPS_ALLOWED_EXTS = array(
+		'html', 'htm', 'css', 'js', 'mjs', 'cjs', 'map', 'json', 'jsonl', 'txt', 'xml', 'svg', 'webmanifest', 'manifest',
+		'png', 'apng', 'jpg', 'jpeg', 'jfif', 'gif', 'webp', 'avif', 'heic', 'heif', 'jxl', 'tif', 'tiff', 'ico', 'bmp', 'cur',
+		'woff', 'woff2', 'ttf', 'otf', 'eot',
+		'mp4', 'webm', 'mp3', 'ogg', 'oga', 'ogv', 'wav', 'flac', 'aac', 'opus',
+		'm4a', 'm4v', 'mov', 'flv', 'pdf',
+		'vtt', 'srt', 'csv', 'md', 'wasm', 'ini',
+	);
+
+	/**
+	 * Extensions (as final extension OR as any interior dot-separated segment)
+	 * that are executable, script or server-config types: every extension the
+	 * released extension BLOCKLIST named (php, phtml, php3-5, php7, phar, pl,
+	 * py, jsp, asp, aspx, cgi, sh, htaccess) plus the handler variants it
+	 * demonstrably missed (php\d* beyond php7 — php8/php9/php2/php6 — pht,
+	 * phps, shtm, fcgi) and the server-config family (ini, htpasswd) that
+	 * covers user.ini-style threats.
+	 *
+	 * Two consumers, one list so they can never drift:
+	 *  - the import gate's executable-interior-segment check;
+	 *  - the one-time legacy sweep, which may DELETE only files whose names
+	 *    match this pattern — i.e. only what the released blocklist SHOULD
+	 *    have blocked. Everything else in an existing bundle (media,
+	 *    subtitles, readmes, notes, extensionless files the released gate
+	 *    legitimately imported) must survive the upgrade untouched.
+	 */
+	private const LPS_EVIL_EXT_PATTERN = '/^(php\d*|phtml|pht|phps|phar|shtm|shtml|ini|htaccess|htpasswd|cgi|fcgi|pl|py|asp|aspx|jsp|sh)$/';
+
+	/**
+	 * Import quota: maximum ZIP entry count and total UNCOMPRESSED size.
+	 *
+	 * Real LPS bundles are a pre-rendered page plus hashed static assets —
+	 * dozens of files and a few MB. These caps keep >100x headroom over
+	 * that while bounding a zip bomb before extraction: without them the
+	 * 50 MB compressed-size cap still admits roughly 50 GB of zeros
+	 * (deflate compresses them ~1000:1) or hundreds of thousands of
+	 * entries, exhausting disk or inodes after a single import.
+	 */
+	private const LPS_MAX_ZIP_ENTRIES = 2000;
+	private const LPS_MAX_UNCOMPRESSED_BYTES = 67108864; // 64 MB
+
+	/**
 	 * Initialize the API handler
 	 */
 	public function __construct()
@@ -1011,6 +1070,436 @@ class Metasync_Custom_Pages_API
 	}
 
 	/**
+	 * Decide whether a normalized ZIP entry name is safe to extract.
+	 *
+	 * Validation runs on the NORMALIZED entry name (backslashes already
+	 * converted to forward slashes) and enforces an allowlist of static
+	 * web-asset types:
+	 *
+	 *  - directory entries (trailing slash) carry no content and pass;
+	 *  - dotfiles (.htaccess, .user.ini, …) and extensionless names are rejected;
+	 *  - the FINAL extension must be in LPS_ALLOWED_EXTS, case-insensitively;
+	 *  - ANY intermediate dot-separated segment that looks executable rejects the
+	 *    name, because Apache's AddHandler matches every extension in a file
+	 *    name — "shell.php8.css" executes as PHP on such hosts. The same rule
+	 *    catches Windows-shaped traps: trailing dots/spaces ("x.php." /
+	 *    "x.php ") and ADS-style colons ("x.php:$DATA") never survive the
+	 *    allowlist because their mangled final segment is not a known extension.
+	 *
+	 * @param string $normalized Entry name with backslashes converted to slashes.
+	 * @return bool True when the entry must be rejected.
+	 */
+	private static function lps_zip_entry_name_is_unsafe($normalized)
+	{
+		if (substr($normalized, -1) === '/') {
+			return false; // Directory entry: materializes as a plain directory.
+		}
+		$base = strtolower(basename($normalized));
+		if ($base === '' || $base[0] === '.') {
+			return true; // Dotfiles (incl. .htaccess / .user.ini) and empty names.
+		}
+		// "user.ini" (no leading dot) is the other PHP user_ini.filename shape:
+		// plain ".ini" is allowed as legacy static data, this basename is not.
+		if ($base === 'user.ini') {
+			return true;
+		}
+		$segments = explode('.', $base);
+		$ext = end($segments);
+		if (count($segments) < 2 || !in_array($ext, self::LPS_ALLOWED_EXTS, true)) {
+			return true; // Extensionless or not an allowed static asset type.
+		}
+		// Executable-looking intermediate segments (php, php8, pht, phps, phar,
+		// shtml, cgi, fcgi, …). AddHandler executes these too, so a safe final
+		// extension ("shell.php8.css") must not smuggle them through. The set
+		// is shared with the legacy sweep via LPS_EVIL_EXT_PATTERN.
+		foreach (array_slice($segments, 1, -1) as $segment) {
+			if (preg_match(self::LPS_EVIL_EXT_PATTERN, $segment)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Decide whether a legacy imported file name carries an executable,
+	 * script or server-config EXTENSION — the only names the one-time sweep
+	 * may delete.
+	 *
+	 * The released extension BLOCKlist legitimately imported everything it did
+	 * not name: media (.wav), subtitles (.vtt), readmes and notes (README,
+	 * .md, .csv) and other static assets. Those are real customer files, so
+	 * the upgrade sweep must never key off the CURRENT import gate (which is
+	 * intentionally stricter for NEW imports) — it deletes only names in the
+	 * released gate's own target class (LPS_EVIL_EXT_PATTERN: the extensions
+	 * it blocked plus the executable/server-config variants it demonstrably
+	 * should have blocked, e.g. php8/pht/phps/shtml/user.ini) — with one
+	 * deliberate carve-out: a generic final ".ini" (config.ini, desktop.ini)
+	 * was legitimately importable customer data and is NOT swept; only the
+	 * "user.ini"/".user.ini" basenames are — as the final
+	 * extension or as any interior dot-separated segment (AddHandler executes
+	 * "shell.php8.css" on multi-extension hosts).
+	 *
+	 * The root ".htaccess" also matches this test (its final dot-segment is
+	 * "htaccess"); the sweep caller exempts it and rewrites it with the
+	 * hardened content instead of deleting it. Nested .htaccess files match
+	 * and are deleted — the released gate's basename check never allowed one
+	 * to be imported anywhere in the tree.
+	 *
+	 * @param string $name File name or relative path (either separator style).
+	 * @return bool True when the file falls in the released gate's blocked class.
+	 */
+	private static function lps_filename_is_known_evil($name)
+	{
+		$base = strtolower(basename(str_replace('\\', '/', $name)));
+		if ($base === '') {
+			return false;
+		}
+		$segments = explode('.', $base);
+		$last = end($segments);
+		// A generic final ".ini" is NOT in the released gate's target class:
+		// the released blocklist never named "ini", so plain config.ini /
+		// desktop.ini files were legitimately imported customer data. Only the
+		// PHP user_ini.filename basenames (".user.ini" and hosts configured
+		// with "user.ini") are an actual code-execution threat, so only those
+		// may be swept. Interior ini segments ("x.ini.css") still match the
+		// interior loop below for AddHandler defense-in-depth.
+		$is_generic_ini_final = ($last === 'ini' && $base !== 'user.ini' && $base !== '.user.ini');
+		if (!$is_generic_ini_final && preg_match(self::LPS_EVIL_EXT_PATTERN, $last)) {
+			return true; // Final extension is an executable/script/config type.
+		}
+		foreach (array_slice($segments, 1, -1) as $segment) {
+			if (preg_match(self::LPS_EVIL_EXT_PATTERN, $segment)) {
+				return true; // Executable interior segment ("x.php8.css").
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Read each ZIP entry's external attributes straight from the raw central
+	 * directory record.
+	 *
+	 * PHP's ZipArchive::statIndex() does not expose external_attributes, so the
+	 * Unix mode bits that mark an entry as a symlink (0xA000) are invisible
+	 * through the object API. Parsing the central directory recovers them.
+	 *
+	 * The parser must never trust a structure libzip does not use: an attacker
+	 * can plant a fake EOCD ("PK\x05\x06") and a fake central directory inside
+	 * the archive COMMENT, past the real EOCD. A plain strrpos() would anchor
+	 * on that fake. Every candidate EOCD is therefore validated against the
+	 * archive's real structure before its central directory is read:
+	 *
+	 *  - its comment length must run exactly to end-of-file;
+	 *  - its central-directory offset/size must be in range and end before the
+	 *    EOCD itself (the comment is no man's land);
+	 *  - its entry count and EVERY parsed entry name must match the archive
+	 *    ZipArchive itself opened (numFiles / getNameIndex), so the attributes
+	 *    provably describe the very entries that will be extracted.
+	 *
+	 * A candidate that fails any check is discarded in favor of the next one
+	 * scanning backward; libzip resolves the same ambiguity the same way.
+	 *
+	 * Returns an empty array for layouts this parser does not understand
+	 * (zip64 overlays, spanned archives, candidates that cannot be matched to
+	 * libzip's view). Callers then fall back to the name-based checks alone:
+	 * that is safe BY DESIGN, not by accident — ZipArchive::extractTo() never
+	 * creates symbolic links (a symlink-marked entry materializes as a regular
+	 * file containing the target path), so the name gate alone still governs
+	 * every file that reaches disk. The attribute scan only powers the
+	 * best-effort early rejection below and for extractors with no symlink
+	 * support at all its absence changes nothing about what is written.
+	 *
+	 * @param string   $zip_path    Path to the ZIP archive.
+	 * @param string[] $entry_names Entry names as ZipArchive sees them (index => name).
+	 * @param string|null $backslash_raw_name Out: raw central-directory name of the
+	 *        first entry whose STORED name contains a backslash while libzip
+	 *        reported a normalized (slash) view of it. Names without the UTF-8
+	 *        flag are reported by libzip with every backslash converted to "/",
+	 *        so a stored "evil.php8\" reaches the name gate as the benign
+	 *        directory "evil.php8/" — invisible to any name-based check. The
+	 *        raw bytes keep the backslash; the caller rejects the archive.
+	 * @return int[] External attributes keyed by entry index.
+	 */
+	private static function read_zip_entry_attributes($zip_path, array $entry_names, &$backslash_raw_name = null)
+	{
+		$data = @file_get_contents($zip_path); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- reads a local archive handle path, not a remote URL
+		$size = is_string($data) ? strlen($data) : 0;
+		if ($size < 22) {
+			return array();
+		}
+
+		// Candidate EOCD signatures can only live in the last 22 + 65535 bytes
+		// (a real EOCD plus its maximum-length comment).
+		$search_from = max(0, $size - 22 - 65535);
+		$candidates = array();
+		$pos = $search_from;
+		while (($pos = strpos($data, "PK\x05\x06", $pos)) !== false) {
+			$candidates[] = $pos;
+			$pos++;
+		}
+
+		// Prefer the LAST structurally consistent EOCD, as libzip does.
+		foreach (array_reverse($candidates) as $eocd) {
+			if ($eocd + 22 > $size) {
+				continue;
+			}
+			$comment_len = unpack('v', substr($data, $eocd + 20, 2));
+			$comment_len = is_array($comment_len) ? (int) $comment_len[1] : -1;
+			if ($eocd + 22 + $comment_len !== $size) {
+				continue; // Comment must run exactly to end-of-file.
+			}
+			$total_entries = unpack('v', substr($data, $eocd + 10, 2));
+			$total_entries = is_array($total_entries) ? (int) $total_entries[1] : -1;
+			if ($total_entries !== count($entry_names)) {
+				continue; // Not the directory libzip opened.
+			}
+			$cd_size = unpack('V', substr($data, $eocd + 12, 4));
+			$cd_off  = unpack('V', substr($data, $eocd + 16, 4));
+			$cd_size = is_array($cd_size) ? (int) $cd_size[1] : 0;
+			$cd_off  = is_array($cd_off) ? (int) $cd_off[1] : 0;
+			if ($cd_off <= 0 || $cd_off + $cd_size > $eocd) {
+				continue; // zip64 placeholders or a CD that overlaps the EOCD/comment.
+			}
+
+			$attributes = array();
+			$pos   = $cd_off;
+			$end   = $cd_off + $cd_size;
+			$index = 0;
+			$parsed_cleanly = true;
+			while ($pos < $end) {
+				if ($pos + 46 > $end || substr($data, $pos, 4) !== "PK\x01\x02") {
+					$parsed_cleanly = false;
+					break;
+				}
+				$name_len    = unpack('v', substr($data, $pos + 28, 2));
+				$extra_len   = unpack('v', substr($data, $pos + 30, 2));
+				$comment_len = unpack('v', substr($data, $pos + 32, 2));
+				$name_len    = is_array($name_len) ? (int) $name_len[1] : -1;
+				$extra_len   = is_array($extra_len) ? (int) $extra_len[1] : -1;
+				$entry_comment_len = is_array($comment_len) ? (int) $comment_len[1] : -1;
+				if ($name_len < 0 || $pos + 46 + $name_len + $extra_len + $entry_comment_len > $end) {
+					$parsed_cleanly = false;
+					break;
+				}
+				// The record must describe the SAME entry libzip will extract.
+				$raw_name = substr($data, $pos + 46, $name_len);
+				// A backslash in the STORED name that libzip reported without
+				// one (it normalizes "\" to "/" for names lacking the UTF-8
+				// flag) is the gate/extractor-disagreement shape: the name
+				// gate saw a benign directory while the archive actually
+				// carries a backslash-named entry. Surface it and stop — this
+				// candidate anchored at the EOCD libzip resolves to (comment
+				// runs to end-of-file, entry count matches numFiles), so an
+				// earlier planted EOCD cannot describe a view libzip opens.
+				if (strpos($raw_name, '\\') !== false) {
+					$backslash_raw_name = $raw_name;
+					return array();
+				}
+				if (!isset($entry_names[$index]) || $raw_name !== $entry_names[$index]) {
+					$parsed_cleanly = false;
+					break;
+				}
+				$attrs = unpack('V', substr($data, $pos + 38, 4));
+				$attributes[$index++] = is_array($attrs) ? (int) $attrs[1] : 0;
+				$pos += 46 + $name_len + $extra_len + $entry_comment_len;
+			}
+			if (!$parsed_cleanly || $pos !== $end || $index !== $total_entries) {
+				continue; // Partial or over-long directory: try an earlier candidate.
+			}
+			return $attributes;
+		}
+
+		return array(); // No candidate matches libzip's view (zip64 overlay, …): documented fallback above.
+	}
+
+	/**
+	 * The hardening .htaccess written into every imported bundle folder.
+	 *
+	 * Shared by the import path (written into staging so it travels with the
+	 * swap) and the legacy sweep. Defense in depth only — the pre-extraction
+	 * name allowlist already keeps executables out of the folder; this only
+	 * matters on Apache hosts where AllowOverride is honored. The FilesMatch
+	 * pattern is case-insensitive and matches an executable extension followed
+	 * by a dot OR the end of the name, so multi-extension names
+	 * ("shell.php8.css") and any casing are denied too. No php_flag engine off:
+	 * it 500s PHP-FPM hosts.
+	 *
+	 * @return string File contents.
+	 */
+	private static function lps_hardening_htaccess_content()
+	{
+		return "# Auto-generated by MetaSync LPS import — do not edit.\n"
+			. "<FilesMatch \"(?i)\\.(php\\d*|phtml|pht|phps|phar|shtm|shtml|cgi|pl|py|jsp|asp|aspx|sh|htaccess)(\\.|$)\">\n"
+			. "    Require all denied\n"
+			. "    Deny from all\n"
+			. "</FilesMatch>\n"
+			. "Options -ExecCGI\n"
+			. "RemoveHandler .php .phtml .pht .phps .php2 .php3 .php4 .php5 .php6 .php7 .php8 .php9 .phar .shtm .shtml .cgi .pl .py .jsp .asp .aspx .sh\n"
+			. "RemoveType .php .phtml .pht .phps .php2 .php3 .php4 .php5 .php6 .php7 .php8 .php9 .phar .shtm .shtml .cgi .pl .py .jsp .asp .aspx .sh\n";
+	}
+
+	/**
+	 * One-time sweep of previously imported LPS bundle folders.
+	 *
+	 * The import gate only runs at import time, so a file an OLDER build let
+	 * through (an x.php8 imported before the allowlist shipped) keeps sitting
+	 * in uploads/metasync-pages/ and keeps being served after the update —
+	 * the gate cannot retroactively protect it. Called once from the plugin's
+	 * upgrade path ('init', flag-guarded in the main class), this walks every
+	 * metasync-pages/<folder>/ and:
+	 *
+	 *  - DELETES only files whose name carries an executable/script/
+	 *    server-config extension (lps_filename_is_known_evil: the released
+	 *    blocklist's own target class, e.g. php variants, pht, phps, shtml,
+	 *    user.ini). The released blocklist legitimately imported media
+	 *    (.wav), subtitles (.vtt), readmes/notes (README, .md, .csv) and
+	 *    other static assets — those are customer data and MUST survive the
+	 *    upgrade, so the sweep deliberately does not apply the stricter
+	 *    current import gate to existing folders.
+	 *  - REWRITES the hardened .htaccess into every folder (and the
+	 *    metasync-pages/ root, which Apache merges over the folders),
+	 *    replacing the pre-widening copy older builds wrote (which did not
+	 *    cover php8/pht/phps/php2/shtml). A .htaccess that is NOT the
+	 *    plugin's own and whose every non-comment line is a benign
+	 *    presentational directive (lps_htaccess_should_rewrite) is a hand
+	 *    edit: it is left untouched (with a log line) rather than clobbered;
+	 *    anything else is always replaced.
+	 *
+	 * Dot-prefixed siblings (.locks, .import-tmp-* staging leftovers) are not
+	 * bundle folders and are skipped.
+	 *
+	 * @return bool True when the sweep ran to completion with no failures.
+	 *              False when it could not even start (uploads error) or any
+	 *              deletion / .htaccess write failed — the caller clears the
+	 *              one-time done-flag so the next request retries. Sites whose
+	 *              uploads dir is permanently unreadable pay one early-return
+	 *              wp_upload_dir() call per retry, not a scan.
+	 */
+	public static function sweep_legacy_lps_imports()
+	{
+		$upload_dir = wp_upload_dir();
+		if (!empty($upload_dir['error'])) {
+			return false;
+		}
+		$base_dir = trailingslashit($upload_dir['basedir']) . 'metasync-pages';
+		if (!is_dir($base_dir)) {
+			return true; // Nothing ever imported here: nothing to sweep.
+		}
+		$clean = true;
+		// The metasync-pages/ root itself can carry a planted .htaccess that
+		// Apache merges over every bundle folder below it (the ZIP gate cannot
+		// place one there, but any single write into the uploads tree can), so
+		// it is swept with the same rules as a folder root.
+		$base_htaccess = $base_dir . '/.htaccess';
+		if (is_file($base_htaccess) && !self::lps_htaccess_should_rewrite($base_htaccess)) {
+			error_log('[MetaSync] LPS legacy sweep left a custom (benign-only) .htaccess untouched in: ' . $base_dir);
+		} elseif (is_file($base_htaccess)) {
+			if (@file_put_contents($base_htaccess, self::lps_hardening_htaccess_content()) === false) {
+				$clean = false;
+				error_log('[MetaSync] LPS legacy sweep FAILED to rewrite the hardening .htaccess in: ' . $base_dir);
+			}
+		}
+		$folders = glob($base_dir . '/*', GLOB_ONLYDIR);
+		foreach (is_array($folders) ? $folders : array() as $folder) {
+			try {
+				$iterator = new RecursiveIteratorIterator(
+					new RecursiveDirectoryIterator($folder, FilesystemIterator::SKIP_DOTS),
+					RecursiveIteratorIterator::LEAVES_ONLY
+				);
+				$folder_prefix_len = strlen($folder);
+				foreach ($iterator as $file) {
+					$rel = str_replace('\\', '/', substr((string) $file, $folder_prefix_len));
+					$rel = ltrim($rel, '/');
+					// The plugin's own hardening file is rewritten below, not deleted.
+					if ($rel === '' || $rel === '.htaccess') {
+						continue;
+					}
+					if (self::lps_filename_is_known_evil($rel)) {
+						@wp_delete_file((string) $file);
+						if (file_exists((string) $file)) {
+							// Not silent: a failure here leaves an executable
+							// in a served folder, so support must see it and
+							// the sweep must retry on the next request.
+							$clean = false;
+							error_log('[MetaSync] LPS legacy sweep FAILED to remove executable/config file (check folder permissions): ' . $rel);
+						} else {
+							// Log what the one-time upgrade removed so support
+							// can reconstruct deletions afterwards.
+							error_log('[MetaSync] LPS legacy sweep removed executable/config file: ' . $rel);
+						}
+					}
+				}
+			} catch (UnexpectedValueException $e) {
+				// An unreadable subtree must not abort the whole sweep — the
+				// .htaccess rewrite for this folder still happens below — but
+				// it means files may remain, so the sweep retries next request.
+				$clean = false;
+				error_log('[MetaSync] LPS legacy sweep could not read folder (will retry): ' . $folder);
+			}
+			$htaccess_path = trailingslashit($folder) . '.htaccess';
+			if (is_file($htaccess_path) && !self::lps_htaccess_should_rewrite($htaccess_path)) {
+				error_log('[MetaSync] LPS legacy sweep left a custom (benign-only) .htaccess untouched in: ' . $folder);
+				continue;
+			}
+			if (@file_put_contents($htaccess_path, self::lps_hardening_htaccess_content()) === false) {
+				$clean = false;
+				error_log('[MetaSync] LPS legacy sweep FAILED to rewrite the hardening .htaccess in: ' . $folder);
+			}
+		}
+		return $clean;
+	}
+
+	/**
+	 * Decide whether a folder-root .htaccess may be replaced by the plugin's
+	 * hardening copy during the legacy sweep.
+	 *
+	 * BENIGN-LINE ALLOWLIST, not a dangerous-directive blocklist: a name list
+	 * can never be complete for the same reason the pre-fix extension blocklist
+	 * was not (ForceType, AddOutputFilter, <If> wrappers, backslash line
+	 * continuations, a UTF-8 BOM before the directive all evade it). A file is
+	 * preserved ONLY when the plugin marker is absent AND every non-comment
+	 * line is empty or one of the known-benign presentational directives
+	 * (Header set/add/append/unset/merge, ServerSignature, ServerTokens,
+	 * AddDefaultCharset). Anything else — plugin marker files, any unknown
+	 * directive, any section wrapper, any continuation — is replaced with the
+	 * hardened copy and the replacement logged. A marker-less file is not
+	 * proof of user customization; the folder is web-served either way.
+	 *
+	 * @param string $path Absolute path to the .htaccess.
+	 * @return bool True when the sweep may overwrite it.
+	 */
+	private static function lps_htaccess_should_rewrite($path)
+	{
+		$contents = (string) file_get_contents($path);
+		if ($contents === '') {
+			return true; // Empty or unreadable: nothing to preserve.
+		}
+		if (strpos($contents, '# Auto-generated by MetaSync LPS import') !== false) {
+			return true; // The plugin's own file (any released build).
+		}
+		foreach (preg_split('/\r\n|\n|\r/', $contents) as $line) {
+			$line = trim($line);
+			if ($line === '' || $line[0] === '#') {
+				continue; // Blank lines and comments carry no directives.
+			}
+			// Benign presentational directives only: Header set/add/append/merge
+			// with a literal value (unset/edit/echo can strip security headers or
+			// reflect request data, and %{…}/expr= values can leak server env).
+			if (!preg_match('/^(?:Header\s+(?:set|add|append|merge)\s|ServerSignature\s|ServerTokens\s|AddDefaultCharset\s)/i', $line)
+				|| strpos($line, '%{') !== false
+				|| stripos($line, 'expr=') !== false) {
+				// Unknown directive, section wrapper (<Files>/<If>/...), a
+				// backslash continuation, a BOM-prefixed or expression-bearing
+				// line: not provably benign, so it is treated as hostile or
+				// stale, not a hand edit.
+				error_log('[MetaSync] LPS legacy sweep replaced a non-plugin .htaccess whose content is not provably benign in: ' . $path);
+				return true;
+			}
+		}
+		return false; // Benign-only custom content: preserve it.
+	}
+
+	/**
 	 * Shared helper: extract a ZIP archive and create or update a custom HTML page.
 	 *
 	 * Made public so the MCP tool (in a different class) can invoke it directly.
@@ -1138,11 +1627,44 @@ class Metasync_Custom_Pages_API
 			);
 		}
 
-		// ZIP Slip guard: validate every entry name before extraction.
-		// Reject absolute paths, parent traversal, and disallow .php files entirely.
+		// ZIP Slip + content guard: validate every entry name and type BEFORE
+		// extraction. Absolute paths and parent traversal are rejected, symbolic-
+		// link entries are rejected outright, and every file entry must pass the
+		// static-asset allowlist (lps_zip_entry_name_is_unsafe). A blocklist can
+		// never enumerate every executable extension a host's handler maps, so
+		// only known-static types are extracted.
+		$entry_names = array();
 		for ($i = 0; $i < $zip->numFiles; $i++) {
-			$entry = $zip->getNameIndex($i);
-			if ($entry === false || $entry === '') {
+			$entry_names[] = $zip->getNameIndex($i);
+		}
+
+		// Quota: bound the entry count and the total UNCOMPRESSED size before a
+		// single byte is extracted (zip bombs otherwise pass the 50 MB compressed
+		// cap while extracting gigabytes or flooding inodes).
+		if ($zip->numFiles > self::LPS_MAX_ZIP_ENTRIES) {
+			$zip->close();
+			$this->recursive_rmdir($staging_dir);
+			return new WP_Error(
+				'zip_quota_exceeded',
+				sprintf('ZIP contains more than %d entries.', self::LPS_MAX_ZIP_ENTRIES),
+				array('status' => 400)
+			);
+		}
+
+		// Raw central-directory scan: symlink attributes plus backslash names
+		// that libzip normalized away before the name gate could see them
+		// (python-written zips carry no UTF-8 flag, so a stored "evil.php8\"
+		// is reported as the benign directory "evil.php8/").
+		$backslash_raw_name = null;
+		$entry_attributes = self::read_zip_entry_attributes($zip_path, $entry_names, $backslash_raw_name);
+		if ($backslash_raw_name !== null) {
+			$zip->close();
+			$this->recursive_rmdir($staging_dir);
+			return new WP_Error('zip_invalid_entry', 'ZIP contains an invalid entry name (backslash separator): ' . sanitize_text_field($backslash_raw_name), array('status' => 400));
+		}
+		$total_uncompressed = 0;
+		foreach ($entry_names as $i => $entry) {
+			if ($entry === false || $entry === '' || preg_match('/[\x00-\x1f]/', $entry)) {
 				$zip->close();
 				$this->recursive_rmdir($staging_dir);
 				return new WP_Error('zip_invalid_entry', 'ZIP contains an invalid entry name.', array('status' => 400));
@@ -1153,9 +1675,69 @@ class Metasync_Custom_Pages_API
 				$this->recursive_rmdir($staging_dir);
 				return new WP_Error('zip_slip_detected', 'ZIP contains an entry with an unsafe path: ' . sanitize_text_field($entry), array('status' => 400));
 			}
-			$ext = strtolower(pathinfo($normalized, PATHINFO_EXTENSION));
-			$blocked_exts = array('php', 'phtml', 'php3', 'php4', 'php5', 'php7', 'phar', 'pl', 'py', 'jsp', 'asp', 'aspx', 'cgi', 'sh', 'htaccess');
-			if (in_array($ext, $blocked_exts, true) || basename($normalized) === '.htaccess') {
+			// Backslashes are forbidden in ZIP entry names (the forward slash is
+			// the only separator the format defines). Normalizing them to "/"
+			// makes the gate and the extractor disagree — a trailing-backslash
+			// name ("evil.php8\") classifies as a directory here but is silently
+			// dropped by extractTo() on Windows and written as a literal-
+			// backslash file on Linux — so such names are rejected outright with
+			// a stated reason instead of being silently mis-handled. This catch
+			// fires when libzip reports the name verbatim (UTF-8 flag set);
+			// names libzip already normalized are caught by the raw
+			// central-directory scan before the loop.
+			if (strpos($entry, '\\') !== false) {
+				$zip->close();
+				$this->recursive_rmdir($staging_dir);
+				return new WP_Error('zip_invalid_entry', 'ZIP contains an invalid entry name (backslash separator): ' . sanitize_text_field($entry), array('status' => 400));
+			}
+
+			$stat = $zip->statIndex($i);
+			if (!is_array($stat)) {
+				$zip->close();
+				$this->recursive_rmdir($staging_dir);
+				return new WP_Error('zip_invalid_entry', 'ZIP contains an unreadable entry.', array('status' => 400));
+			}
+			$total_uncompressed += (int) $stat['size'];
+			if ($total_uncompressed > self::LPS_MAX_UNCOMPRESSED_BYTES) {
+				$zip->close();
+				$this->recursive_rmdir($staging_dir);
+				return new WP_Error(
+					'zip_quota_exceeded',
+					sprintf('ZIP contents exceed the %d MB total uncompressed-size limit.', intval(self::LPS_MAX_UNCOMPRESSED_BYTES / 1048576)),
+					array('status' => 400)
+				);
+			}
+
+			// Entry type is decided from the NAME ONLY: ZipArchive::extractTo()
+			// writes a directory when (and only when) the entry name ends in a
+			// slash — it never consults the external attributes. Deciding
+			// "directory" from attribute bits here would let an attacker set the
+			// DOS directory bit (0x10) or a Unix dir mode on a regular file
+			// ("shell.php8") and skip the allowlist for a file that extracts
+			// WITH its content. Attributes are used solely for the best-effort
+			// symlink rejection below; they can never change classification.
+			$is_directory = substr($normalized, -1) === '/';
+
+			// A directory entry named ".htaccess" would materialize as a real
+			// DIRECTORY at the hardening file's path, and file_put_contents()
+			// onto a directory fails silently — the finished bundle would ship
+			// with NO hardening .htaccess at all while the import reports
+			// success. Reject the entry explicitly so the hardening layer can
+			// never be neutralized without a signal.
+			if ($is_directory && basename(rtrim($normalized, '/')) === '.htaccess') {
+				$zip->close();
+				$this->recursive_rmdir($staging_dir);
+				return new WP_Error('zip_unsafe_entry', 'ZIP contains an entry with an unsafe path (directory named .htaccess): ' . sanitize_text_field($entry), array('status' => 400));
+			}
+
+			$external_attributes = isset($entry_attributes[$i]) ? (int) $entry_attributes[$i] : 0;
+			$unix_mode = ($external_attributes >> 16) & 0xF000;
+			if ($unix_mode === 0xA000) {
+				$zip->close();
+				$this->recursive_rmdir($staging_dir);
+				return new WP_Error('zip_unsafe_entry', 'ZIP contains a symbolic-link entry: ' . sanitize_text_field($entry), array('status' => 400));
+			}
+			if (!$is_directory && self::lps_zip_entry_name_is_unsafe($normalized)) {
 				$zip->close();
 				$this->recursive_rmdir($staging_dir);
 				return new WP_Error('zip_unsafe_entry', 'ZIP contains a disallowed file type: ' . sanitize_text_field($entry), array('status' => 400));
@@ -1174,18 +1756,42 @@ class Metasync_Custom_Pages_API
 			);
 		}
 
+		// Quota, part 2 — REAL bytes. The declared-size check above is only an
+		// early bound: the central-directory sizes are attacker-written, so a
+		// lying archive can declare 100 bytes while its deflate streams expand
+		// to gigabytes. The same cap is therefore re-enforced on the bytes that
+		// actually reached the staging disk: the extracted tree is measured and
+		// the import is rejected (staging cleaned) when the real total exceeds
+		// the quota. The bundle only moves into uploads/metasync-pages after
+		// passing this check, so nothing over-quota is ever served or kept.
+		$extracted_bytes = $this->directory_tree_byte_total($staging_dir);
+		if ($extracted_bytes > self::LPS_MAX_UNCOMPRESSED_BYTES) {
+			$this->recursive_rmdir($staging_dir);
+			return new WP_Error(
+				'zip_quota_exceeded',
+				sprintf('ZIP contents exceed the %d MB total uncompressed-size limit.', intval(self::LPS_MAX_UNCOMPRESSED_BYTES / 1048576)),
+				array('status' => 400)
+			);
+		}
+
 		// Drop a hardening .htaccess to block any script execution from the directory.
-		// (Apache-only; on Nginx the pre-extraction extension blocklist above is the
-		// real guard.) Written into staging so it travels with the swap.
-		$htaccess_content = "# Auto-generated by MetaSync LPS import — do not edit.\n"
-			. "<FilesMatch \"\\.(php|phtml|php3|php4|php5|php7|phar|pl|py|jsp|asp|aspx|cgi|sh)$\">\n"
-			. "    Require all denied\n"
-			. "    Deny from all\n"
-			. "</FilesMatch>\n"
-			. "Options -ExecCGI\n"
-			. "RemoveHandler .php .phtml .php3 .php4 .php5 .php7 .phar\n"
-			. "RemoveType .php .phtml .php3 .php4 .php5 .php7 .phar\n";
-		@file_put_contents(trailingslashit($staging_dir) . '.htaccess', $htaccess_content);
+		// (Apache-only; on Nginx the pre-extraction allowlist above is the real
+		// guard.) Written into staging so it travels with the swap. Defense in
+		// depth only — the allowlist already keeps executables out of the folder.
+		// The FilesMatch pattern is case-insensitive and matches an executable
+		// extension followed by a dot OR the end of the name, so multi-extension
+		// names ("shell.php8.css") and any casing are denied too.
+		// The write must not fail silently: a bundle without its hardening file
+		// must never ship, so a failed write aborts the whole import.
+		$htaccess_written = file_put_contents(trailingslashit($staging_dir) . '.htaccess', self::lps_hardening_htaccess_content());
+		if ($htaccess_written === false) {
+			$this->recursive_rmdir($staging_dir);
+			return new WP_Error(
+				'htaccess_write_failed',
+				'Could not write the hardening .htaccess into the extracted bundle.',
+				array('status' => 500)
+			);
+		}
 
 		$assets_dir_url = trailingslashit($upload_dir['baseurl']) . 'metasync-pages/' . $assets_folder;
 
@@ -2015,6 +2621,40 @@ class Metasync_Custom_Pages_API
 
 		// Extremely unlikely fallback: append a random suffix.
 		return $parent . $leaf . '-' . wp_rand(1000, 9999);
+	}
+
+	/**
+	 * Sum the REAL byte size of every regular file under a directory.
+	 *
+	 * Used to enforce the uncompressed-size quota on the bytes that actually
+	 * reached disk after extraction, instead of on the attacker-declared
+	 * central-directory sizes the early bound has to trust: a lying archive
+	 * cannot under-declare its way past the cap once the extracted tree is
+	 * measured from the filesystem.
+	 *
+	 * @param string $dir Directory to measure recursively.
+	 * @return int Total bytes of regular files found (partial count when a
+	 *             subtree is unreadable — the entry-count quota already
+	 *             bounds how many files an archive can plant).
+	 */
+	private function directory_tree_byte_total($dir)
+	{
+		$total = 0;
+		try {
+			$iterator = new RecursiveIteratorIterator(
+				new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS),
+				RecursiveIteratorIterator::LEAVES_ONLY
+			);
+			foreach ($iterator as $file) {
+				$size = filesize((string) $file);
+				if (is_int($size)) {
+					$total += $size;
+				}
+			}
+		} catch (UnexpectedValueException $e) {
+			// Count what could be read; the caller compares against the quota.
+		}
+		return $total;
 	}
 
 	/**

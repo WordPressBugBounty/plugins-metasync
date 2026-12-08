@@ -68,16 +68,27 @@ class MCP_Tool_List_Posts_SEO_Inventory extends MCP_Tool_Base {
     }
 
     public function execute($params) {
+        global $metasync_mcp_server;
+
         $this->validate_params($params);
         $this->require_capability('read');
 
         // Sanitize BEFORE the security check so trimming can't bypass it
         $post_status = isset($params['post_status']) ? sanitize_text_field($params['post_status']) : 'publish';
 
-        // Sensitive statuses require edit_posts capability
-        $sensitive_statuses = ['private', 'draft', 'pending', 'any'];
-        if (in_array($post_status, $sensitive_statuses, true)) {
-            $this->require_capability('edit_posts');
+        // Non-public statuses require an authorized identity, computed from the
+        // authenticated identity (see Metasync_SEO_Inventory_Builder::identity_can_view_nonpublic()).
+        // A bare require_capability('edit_posts') would be a no-op here: it
+        // returns true unconditionally for API-key sessions
+        // (METASYNC_MCP_API_KEY_AUTH), and MCP-key authentication impersonates
+        // the admin owner, so read-only keys would pass a capability check too.
+        $can_view_nonpublic = Metasync_SEO_Inventory_Builder::identity_can_view_nonpublic(
+            $metasync_mcp_server && method_exists($metasync_mcp_server, 'get_authenticated_identity')
+                ? $metasync_mcp_server->get_authenticated_identity()
+                : null
+        );
+        if ('publish' !== $post_status && !$can_view_nonpublic) {
+            throw new Exception('Insufficient permissions: only publish is available without edit_posts.'); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- JSON-RPC error payload, JSON-encoded on output, never rendered as HTML
         }
 
         $args = [
@@ -89,7 +100,7 @@ class MCP_Tool_List_Posts_SEO_Inventory extends MCP_Tool_Base {
             'modified_after' => isset($params['modified_after']) ? sanitize_text_field($params['modified_after']) : '',
         ];
 
-        $result = Metasync_SEO_Inventory_Builder::build($args);
+        $result = Metasync_SEO_Inventory_Builder::build($args, $can_view_nonpublic);
 
         return $this->success($result);
     }

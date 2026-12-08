@@ -15,7 +15,7 @@
  * Plugin Name:       Search Atlas SEO - OTTO AI SEO Automation for WordPress
  * Plugin URI:        https://searchatlas.com/
  * Description:       AI-powered SEO & GEO for WordPress: OTTO auto-optimizes meta, schema & content, and helps you rank on Google and in AI search.
- * Version:           2.7.9
+ * Version:           2.7.10
  * Requires at least: 6.3
  * Requires PHP:      8.1
  * Author:            Search Atlas
@@ -59,7 +59,7 @@ require_once __DIR__ . '/includes/class-metasync-seo-restore.php';
  * Start at version 1.0.0 and use SemVer - https://semver.org
  * Rename this for your plugin and update it as you release new versions.
  */
-$metasync_version = '2.7.9';
+$metasync_version = '2.7.10';
 define('METASYNC_VERSION', preg_match('/^\d+\.\d+/', $metasync_version) ? $metasync_version : '9.9.9');
 /**
  * Define the current required php version 
@@ -566,6 +566,25 @@ function check_metasync_updates()
             metasync_track_upgrade_failure($current_version, $plugin_version, 'version_migrations');
             throw $e;
         }
+
+        // Sitemap caches outlive the update: the entries transient lasts 30
+        // days and the news/video XML documents persist until a rebuild is
+        // flagged. Enumeration-logic changes (e.g. password-protected URLs
+        // now excluded) must reach sites that publish nothing for weeks, so
+        // drop the caches once on version change instead of waiting for the
+        // next post save. Mirrors
+        // Metasync_Sitemap_Generator::mark_sitemaps_stale() without
+        // instantiating the generator (its constructor re-registers
+        // front-end hooks that the loader may already have registered).
+        require_once plugin_dir_path(__FILE__) . 'sitemap/class-metasync-sitemap-generator.php';
+        delete_transient(Metasync_Sitemap_Generator::ENTRIES_TRANSIENT);
+        $upgrade_news_settings = get_option('metasync_news_sitemap_settings', array());
+        $upgrade_video_settings = get_option('metasync_video_sitemap_settings', array());
+        update_option('metasync_sitemap_stale', array(
+            'general' => true,
+            'news'    => !empty($upgrade_news_settings['enabled']),
+            'video'   => !empty($upgrade_video_settings['enabled']),
+        ), false);
 
         // The developer endpoint-switching panel has been removed. Reset its
         // persisted staging mode so upgrades cannot keep routing API requests

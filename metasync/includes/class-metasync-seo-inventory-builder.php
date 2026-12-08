@@ -49,9 +49,13 @@ class Metasync_SEO_Inventory_Builder {
      *     @type bool   $include_issues Whether to add pre-computed issue flags. Default true.
      *     @type string $modified_after ISO 8601 date — only return posts modified after this.
      * }
+     * @param bool  $can_view_nonpublic Whether the caller is authorized to read
+     *     non-public (draft/pending/private/any) content. Compute this from the
+     *     authenticated identity with identity_can_view_nonpublic(). Default
+     *     false: a direct caller is publish-only no matter what $args asks for.
      * @return array Inventory payload with items, total, next_cursor, has_more.
      */
-    public static function build(array $args = []): array {
+    public static function build(array $args = [], bool $can_view_nonpublic = false): array {
         $post_type      = isset($args['post_type']) ? sanitize_text_field($args['post_type']) : 'any';
         $post_status    = isset($args['post_status']) ? sanitize_text_field($args['post_status']) : 'publish';
         $limit          = isset($args['limit']) ? absint($args['limit']) : self::DEFAULT_LIMIT;
@@ -60,6 +64,33 @@ class Metasync_SEO_Inventory_Builder {
         $modified_after = isset($args['modified_after']) ? sanitize_text_field($args['modified_after']) : '';
 
         $limit = max(1, min($limit, self::MAX_LIMIT));
+
+        // Canonicalize post_type: only 'post' and 'page' are honored; every
+        // other value ('any', unknown types, comma lists) falls back to the
+        // default post+page set so no caller can widen the inventory query
+        // to other post types.
+        if ($post_type !== 'post' && $post_type !== 'page') {
+            $post_type = 'any';
+        }
+
+        // Canonicalize post_status to a single known status; every other value
+        // (unknown statuses, comma lists) fails safe to 'publish' so crafted
+        // parameters can never widen the query to non-public content. This is
+        // the last-line backstop for direct callers: the REST endpoint and the
+        // MCP tool compute $can_view_nonpublic from the authenticated identity
+        // (see identity_can_view_nonpublic()) and deny non-public statuses
+        // before reaching this method.
+        if (!in_array($post_status, ['publish', 'draft', 'pending', 'private', 'any'], true)) {
+            $post_status = 'publish';
+        }
+
+        // Fail closed: without an explicit clearance flag the inventory is
+        // publish-only, no matter what the input claims. A caller that wants
+        // drafts/private must compute the flag from an authenticated identity
+        // that is allowed to read them.
+        if (!$can_view_nonpublic) {
+            $post_status = 'publish';
+        }
 
         $query_args = [
             'post_type'              => $post_type === 'any' ? ['post', 'page'] : $post_type,
@@ -131,6 +162,47 @@ class Metasync_SEO_Inventory_Builder {
             'next_cursor' => $has_more ? $next_cursor : null,
             'has_more'    => $has_more,
         ];
+    }
+
+    /**
+     * Decide whether the authenticated caller may read non-public statuses
+     * (draft, pending, private, any) through the inventory surface.
+     *
+     * Policy, shared by the REST endpoint and the MCP tool so both surfaces
+     * enforce the same rule for the same credential:
+     *  - a real WordPress user session (X-WP-Nonce or user JWT) needs
+     *    edit_posts;
+     *  - a per-client MCP key needs full access; read-only keys stay
+     *    publish-only;
+     *  - machine credentials (plugin API key, bridge key, API-key JWT) and
+     *    any unrecognized identity are publish-only.
+     *
+     * The MCP key branch deliberately does NOT use capabilities: client-key
+     * authentication impersonates the key's owner (an administrator), so
+     * current_user_can() would pass even for read-only keys. The access
+     * level recorded on the identity is what must gate access.
+     *
+     * @param array|null $identity Identity from the MCP server's
+     *     get_authenticated_identity(), or null when unavailable.
+     * @return bool
+     */
+    public static function identity_can_view_nonpublic($identity): bool {
+        if (!is_array($identity)) {
+            return false;
+        }
+
+        switch ($identity['type'] ?? '') {
+            case 'user':
+                return current_user_can('edit_posts');
+            case 'mcp_key':
+                // Metasync_MCP_Keys::ACCESS_FULL; compared as a literal so
+                // this file keeps no hard dependency on the MCP keys class.
+                return ($identity['access'] ?? '') === 'full';
+            default:
+                // 'api_key' (plugin token, bridge key, API-key JWT) and
+                // anything unrecognized.
+                return false;
+        }
     }
 
     /**

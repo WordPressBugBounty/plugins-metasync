@@ -996,14 +996,29 @@ class Metasync_Seo_Output
 	}
 
 	/**
-	 * Add openingHours from the parallel days[] / times[] arrays.
+	 * Add openingHours (text) and openingHoursSpecification (structured) from
+	 * the parallel days[] / times[] arrays.
 	 *
-	 * Emits valid schema.org openingHours strings ("Tu 09:00-12:00"): two-letter
+	 * Both properties are built from the same validated rows in one pass, so
+	 * they can never contradict each other. The text form keeps the schema.org
+	 * openingHours strings ("Tu 09:00-12:00"): two-letter
 	 * day codes and zero-padded HH:MM-HH:MM ranges. Days and times are paired
 	 * by row index, so repeated days (e.g. a mid-day break expressed as two
 	 * Tuesday rows) are preserved, and a skipped row never shifts later pairs.
-	 * Rows with an unknown day or a malformed time are skipped. The legacy
-	 * 'Tuseday' value stored by older versions is mapped to 'Tu'.
+	 * Only rows whose time normalizes to a strict 24-hour HH:MM-HH:MM range
+	 * (24:00 allowed as a close) are emitted; anything else is skipped so the
+	 * JSON-LD stays valid. Stored values run through the shared normalizer
+	 * first, so legacy unambiguous rows still emit without a re-save. The admin
+	 * flags rows that survive normalization unparseable (inline on the Opening
+	 * Hours field and as a save-time warning), and the settings sanitizer
+	 * normalizes common formats (9am-5pm, 09.00-17.00) on save. Keep the strict
+	 * pattern identical to Metasync_Settings_Registration::OPENING_HOURS_PATTERN.
+	 * The legacy 'Tuseday' value stored by older versions is mapped to 'Tu'.
+	 *
+	 * The structured form (dayOfWeek + opens/closes) is the one Google
+	 * documents for LocalBusiness rich results; it is emitted one specification
+	 * per row, so a split shift becomes two specifications on the same day and
+	 * a "24:00" close uses Google's 23:59 end-of-day pattern in both forms.
 	 *
 	 * @param array $entity  JSON-LD entity (by reference).
 	 * @param array $options Saved localseo options.
@@ -1034,10 +1049,37 @@ class Metasync_Seo_Output
 			'su'        => 'Su',
 		);
 
+		// Full schema.org day names for the structured form, keyed by the same
+		// two-letter code $day_map produces, so both properties are derived
+		// from one validated row and can never disagree.
+		$day_names = array(
+			'Mo' => 'Monday',
+			'Tu' => 'Tuesday',
+			'We' => 'Wednesday',
+			'Th' => 'Thursday',
+			'Fr' => 'Friday',
+			'Sa' => 'Saturday',
+			'Su' => 'Sunday',
+		);
+
 		$hours = array();
+		$specs = array();
 		foreach ($days as $i => $day) {
 			$time = $times[$i] ?? '';
-			if (!is_string($day) || !is_string($time)) {
+			if (!is_string($day) || !is_string($time) || $day === '' || $time === '') {
+				continue;
+			}
+			// Values saved before the format rules existed (or written by other
+			// tools) are normalized here too, so an unambiguous legacy row still
+			// emits instead of silently disappearing until the next settings
+			// save rewrites it.
+			if (class_exists('Metasync_Settings_Registration')) {
+				$normalized = Metasync_Settings_Registration::normalize_opening_hours($time);
+				if ($normalized !== '') {
+					$time = $normalized;
+				}
+			}
+			if (!preg_match('/^(?:[01]\d|2[0-3]):[0-5]\d-(?:(?:[01]\d|2[0-3]):[0-5]\d|24:00)$/D', $time)) {
 				continue;
 			}
 
@@ -1072,10 +1114,19 @@ class Metasync_Seo_Output
 			}
 
 			$hours[] = sprintf('%s %02d:%02d-%02d:%02d', $day_map[$day_key], $open_h, $open_m, $close_h, $close_m);
+			$specs[] = array(
+				'@type'     => 'OpeningHoursSpecification',
+				'dayOfWeek' => $day_names[$day_map[$day_key]],
+				'opens'     => sprintf('%02d:%02d', $open_h, $open_m),
+				'closes'    => sprintf('%02d:%02d', $close_h, $close_m),
+			);
 		}
 
 		if (!empty($hours)) {
 			$entity['openingHours'] = $hours;
+		}
+		if (!empty($specs)) {
+			$entity['openingHoursSpecification'] = $specs;
 		}
 	}
 
@@ -1529,7 +1580,11 @@ class Metasync_Seo_Output
 	private function get_archive_canonical_url() {
 		if (is_home()) {
 			$blog_page_id = (int) get_option('page_for_posts');
-			if ($blog_page_id > 0) {
+			// page_for_posts is only meaningful when the front page is a static
+			// page. With a latest-posts homepage a stale page_for_posts row must
+			// not steal the homepage canonical, so gate the posts-page branch on
+			// show_on_front the same way WordPress core does.
+			if ($blog_page_id > 0 && get_option('show_on_front') === 'page') {
 				// Honour a manual MetaSync canonical override on the Posts page
 				// (validated — corrupted legacy rows are ignored,).
 				$override = Metasync_Canonical_Sanitizer::sanitize(
@@ -1543,12 +1598,12 @@ class Metasync_Seo_Output
 				if ($override !== '') {
 					return esc_url($override);
 				}
-				return $this->maybe_build_headless_url(get_permalink($blog_page_id), 'page');
+				return $this->append_archive_page($this->maybe_build_headless_url(get_permalink($blog_page_id), 'page'));
 			}
 			if ($this->headless_is_active()) {
 				return $this->get_headless_home_url();
 			}
-			return home_url('/');
+			return $this->append_archive_page(home_url('/'));
 		}
 
 		if (is_category() || is_tag() || is_tax()) {
@@ -1567,28 +1622,81 @@ class Metasync_Seo_Output
 				}
 
 				$link = get_term_link($term);
-				return is_wp_error($link) ? '' : $this->maybe_build_headless_url($link);
+				return is_wp_error($link) ? '' : $this->append_archive_page($this->maybe_build_headless_url($link));
 			}
 			return '';
 		}
 
 		if (is_author()) {
-			return $this->maybe_build_headless_url(get_author_posts_url(get_queried_object_id()));
+			return $this->append_archive_page($this->maybe_build_headless_url(get_author_posts_url(get_queried_object_id())));
 		}
 
 		if (is_day()) {
-			return $this->maybe_build_headless_url(get_day_link(get_query_var('year'), get_query_var('monthnum'), get_query_var('day')));
+			return $this->append_archive_page($this->maybe_build_headless_url(get_day_link(get_query_var('year'), get_query_var('monthnum'), get_query_var('day'))));
 		}
 
 		if (is_month()) {
-			return $this->maybe_build_headless_url(get_month_link(get_query_var('year'), get_query_var('monthnum')));
+			return $this->append_archive_page($this->maybe_build_headless_url(get_month_link(get_query_var('year'), get_query_var('monthnum'))));
 		}
 
 		if (is_year()) {
-			return $this->maybe_build_headless_url(get_year_link(get_query_var('year')));
+			return $this->append_archive_page($this->maybe_build_headless_url(get_year_link(get_query_var('year'))));
 		}
 
 		return '';
+	}
+
+	/**
+	 * Append the current archive page number to a resolved archive URL so
+	 * paginated archive pages (blog home, taxonomy, author, date) self-
+	 * canonicalise instead of every page declaring page 1.
+	 *
+	 * Mirrors core's pagination URL shapes: a /{pagination_base}/N/ segment
+	 * under pretty permalinks, ?paged=N without them. Manual canonical
+	 * overrides never reach this helper (they return earlier in the callers),
+	 * so a pinned URL stays verbatim. Headless-rehosted URLs are left alone:
+	 * the headless surface owns its own pagination story, and appending a WP
+	 * segment to a rehosted URL could name a page the frontend never serves.
+	 *
+	 * @param string $url Resolved archive URL (may be empty).
+	 * @return string
+	 */
+	private function append_archive_page($url) {
+		# Guarded like the paged-singular block below: a harness without core's
+		# query functions keeps the page-1 behaviour instead of fataling.
+		if (!function_exists('get_query_var')) {
+			return $url;
+		}
+
+		$paged = (int) get_query_var('paged');
+		if ($paged < 2 || $url === '') {
+			return $url;
+		}
+
+		if ($this->headless_is_active()) {
+			return $url;
+		}
+
+		global $wp_rewrite;
+		if (is_object($wp_rewrite) && method_exists($wp_rewrite, 'using_permalinks') && $wp_rewrite->using_permalinks()) {
+			$base = (is_string($wp_rewrite->pagination_base) && $wp_rewrite->pagination_base !== '')
+				? $wp_rewrite->pagination_base
+				: 'page';
+
+			# Append to the PATH and pass core's 'paged' slash type: a query
+			# string already on the archive URL (a language filter from a
+			# multilingual plugin, say) must end up after the page segment,
+			# not inside it, and no-trailing-slash permalink structures must
+			# get core's unslashed paged form instead of naming a URL that
+			# redirect_canonical would immediately 301.
+			$query_pos = strpos($url, '?');
+			$query = $query_pos === false ? '' : substr($url, $query_pos);
+			$path_url = $query === '' ? $url : substr($url, 0, $query_pos);
+
+			return user_trailingslashit(trailingslashit($path_url) . $base . '/' . $paged, 'paged') . $query;
+		}
+
+		return add_query_arg('paged', (string) $paged, $url);
 	}
 
 	/**
@@ -1647,6 +1755,29 @@ class Metasync_Seo_Output
 
 		if ($metasync_canonical !== '') {
 			return esc_url($metasync_canonical);
+		}
+
+		# Paged singular views (a post split with <!--nextpage-->, or comment
+		# pages) must self-canonicalise the way core does. MetaSync removes
+		# core's rel_canonical on singular pages, so without this the permalink
+		# emitted below would declare page 1 on every page of the post — a
+		# regression against core's own wp_get_canonical_url(). A manual
+		# override (returned above) still wins verbatim. The function_exists
+		# guards keep a test harness without core loaded on the old behaviour
+		# instead of fataling.
+		if (function_exists('get_query_var') && function_exists('wp_get_canonical_url')) {
+			$page = (int) get_query_var('page', 1);
+			$cpage = (int) get_query_var('cpage', 1);
+			if ($page > 1 || $cpage > 1) {
+				$core_canonical = wp_get_canonical_url($post);
+				if (is_string($core_canonical) && $core_canonical !== '') {
+					# Rehost like the permalink fallback below does: on a
+					# headless site a builder failure returns an empty string,
+					# so the WordPress backend host can never leak into public
+					# metadata and canonical/og:url stay on one host per page.
+					return esc_url($this->maybe_build_headless_url($core_canonical, $post->post_type));
+				}
+			}
 		}
 
 		# Try to get the permalink using WordPress function

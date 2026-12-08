@@ -92,6 +92,96 @@ class Metasync_Site_Health
 	}
 
 	/**
+	 * Site Health test: is the installed plugin version current?
+	 *
+	 * Registered with the other direct tests in register_tests(). Uses the
+	 * same data source as the admin update banner (the wordpress.org update
+	 * transient and the stored plugin version), so both surfaces agree. A
+	 * major/minor gap reports critical, a patch-only gap recommended, and a
+	 * current install good. Copy stays brand-neutral for white-labelled sites.
+	 *
+	 * @since    1.0.0
+	 * @return   array    Site Health test result.
+	 */
+	public function run_version_status_test() {
+		$plugin_name       = Metasync::get_effective_plugin_name();
+		$installed_version = get_option( 'metasync_version', '0.0.0' );
+
+		$result = [
+			'label'       => sprintf(
+				/* translators: %s: plugin name. */
+				__( '%s is up to date', 'metasync' ),
+				$plugin_name
+			),
+			'status'      => 'good',
+			'badge'       => [
+				'label' => __( 'Security', 'metasync' ),
+				'color' => 'blue',
+			],
+			'description' => sprintf(
+				'<p>%s</p>',
+				esc_html(
+					sprintf(
+						/* translators: 1: plugin name, 2: version number. */
+						__( 'You are running %1$s version %2$s.', 'metasync' ),
+						$plugin_name,
+						$installed_version
+					)
+				)
+			),
+			'actions'     => '',
+			'test'        => 'metasync_version',
+		];
+
+		$plugin_file    = plugin_basename( dirname( __DIR__ ) . '/metasync.php' );
+		$update_plugins = get_site_transient( 'update_plugins' );
+		$latest_version = '';
+		if ( $update_plugins
+			&& isset( $update_plugins->response[ $plugin_file ]->new_version )
+			&& is_string( $update_plugins->response[ $plugin_file ]->new_version ) ) {
+			$latest_version = $update_plugins->response[ $plugin_file ]->new_version;
+		}
+
+		if ( ! ( $latest_version !== '' && version_compare( $installed_version, $latest_version, '<' ) ) ) {
+			return $result;
+		}
+
+		$critical = Metasync::is_version_minor_or_more_behind( $installed_version, $latest_version );
+
+		$result['status'] = $critical ? 'critical' : 'recommended';
+		$result['label']  = $critical
+			? sprintf(
+				/* translators: %s: plugin name. */
+				__( '%s is significantly out of date', 'metasync' ),
+				$plugin_name
+			)
+			: sprintf(
+				/* translators: %s: plugin name. */
+				__( '%s has an update available', 'metasync' ),
+				$plugin_name
+			);
+		$result['badge']['color'] = $critical ? 'red' : 'orange';
+		$result['description']    = sprintf(
+			'<p>%s</p>',
+			esc_html(
+				sprintf(
+					/* translators: 1: installed version, 2: available version. */
+					__( 'You are running version %1$s while version %2$s is available. The update includes fixes for known issues that can affect how search engines see your site.', 'metasync' ),
+					$installed_version,
+					$latest_version
+				)
+			)
+		);
+		$result['actions'] = sprintf(
+			'<p><a class="button button-primary" href="%s">%s</a></p>',
+			esc_url( admin_url( 'update-core.php' ) ),
+			__( 'Update now', 'metasync' )
+		);
+
+		return $result;
+	}
+
+	/**
 	 * Build an HTML anchor tag pointing to a MetaSync admin page.
 	 *
 	 * Uses the whitelabel-aware static page slug from Metasync_Admin so that
@@ -264,6 +354,12 @@ class Metasync_Site_Health
 				/* translators: %s: OTTO name (whitelabel). */
 				'label' => sprintf(__('%s Crawl Job Reliability', 'metasync'), Metasync::get_whitelabel_otto_name()),
 				'test'  => [$this, 'otto_job_reliability_check']
+			];
+
+			// Plugin Version Health Check (current vs the wordpress.org advertised one)
+			$tests['direct']['metasync_version'] = [
+				'label' => __('Plugin Version', 'metasync'),
+				'test'  => [$this, 'run_version_status_test']
 			];
 
 			return $tests;

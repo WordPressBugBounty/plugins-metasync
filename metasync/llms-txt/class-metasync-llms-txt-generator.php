@@ -43,6 +43,16 @@ class Metasync_Llms_Txt_Generator
         add_action('deleted_post', array($this, 'invalidate_cache'));
         add_action('trashed_post', array($this, 'invalidate_cache'));
 
+        // Invalidate when a noindex storage key is written directly. save_post
+        // fires only on editor saves, but the MCP exclude tool, the MCP
+        // post-meta tools and the bulk importers write post meta bare —
+        // without this, a just-excluded post stays listed in a warm cached
+        // document until the TTL expires while the sitemap drops it at once.
+        // Mirrors the sitemap's bust_sitemap_on_meta_update() key set.
+        add_action('added_post_meta',   array($this, 'invalidate_on_noindex_meta_update'), 10, 3);
+        add_action('updated_post_meta', array($this, 'invalidate_on_noindex_meta_update'), 10, 3);
+        add_action('deleted_post_meta', array($this, 'invalidate_on_noindex_meta_update'), 10, 3);
+
         // Invalidate when the settings are updated.
         add_action('update_option_' . self::OPTION_KEY, array($this, 'invalidate_cache'));
         add_action('add_option_' . self::OPTION_KEY, array($this, 'invalidate_cache'));
@@ -640,6 +650,28 @@ class Metasync_Llms_Txt_Generator
     }
 
     /**
+     * Drop the cached documents when either noindex storage key changes.
+     *
+     * Both keys decide whether a post belongs in the listing, and both are
+     * routinely written without a surrounding save_post (the MCP exclude
+     * tool, the MCP post-meta tools, the bulk importers), so the documents
+     * must not wait out the cache TTL before reflecting the new
+     * indexability. Key set mirrors the sitemap's
+     * bust_sitemap_on_meta_update().
+     *
+     * @param int    $meta_id   Unused meta row id.
+     * @param int    $object_id Post the meta belongs to.
+     * @param string $meta_key  Meta key being written.
+     * @return void
+     */
+    public function invalidate_on_noindex_meta_update($meta_id, $object_id, $meta_key)
+    {
+        if ($meta_key === '_metasync_robots_index' || $meta_key === 'metasync_common_robots') {
+            $this->invalidate_cache();
+        }
+    }
+
+    /**
      * Fetch posts that should appear in the listing.
      *
      * Protected so a test double can substitute the query without depending
@@ -677,6 +709,15 @@ class Metasync_Llms_Txt_Generator
             'orderby'        => 'modified',
             'order'          => 'DESC',
             'no_found_rows'  => true,
+            // A post noindexed through EITHER storage form must stay out:
+            // _metasync_robots_index ('noindex', SEO sidebar / MCP exclude
+            // tool) and the serialized metasync_common_robots array carrying
+            // 'noindex' => 'noindex' (classic robots meta box). The frontend
+            // robots resolver and the sitemap noindex lookup honor both, so
+            // the listing cannot be the odd one out — a noindex URL in
+            // llms.txt advertises a page that declares itself unindexable.
+            // Top-level clauses AND together; WP_Meta_Query wraps LIKE values
+            // in %...% after esc_like().
             'meta_query'     => [
                 [
                     'relation' => 'OR',
@@ -688,6 +729,18 @@ class Metasync_Llms_Txt_Generator
                         'key'     => '_metasync_robots_index',
                         'value'   => 'noindex',
                         'compare' => '!=',
+                    ],
+                ],
+                [
+                    'relation' => 'OR',
+                    [
+                        'key'     => 'metasync_common_robots',
+                        'compare' => 'NOT EXISTS',
+                    ],
+                    [
+                        'key'     => 'metasync_common_robots',
+                        'value'   => '"noindex";s:7:"noindex"',
+                        'compare' => 'NOT LIKE',
                     ],
                 ],
             ],

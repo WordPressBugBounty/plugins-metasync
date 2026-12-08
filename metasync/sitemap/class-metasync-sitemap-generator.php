@@ -262,6 +262,7 @@ class Metasync_Sitemap_Generator
         }
 
         $this->register_cache_bust_hooks();
+        $this->register_robots_sync_hooks();
     }
 
     /**
@@ -505,6 +506,95 @@ class Metasync_Sitemap_Generator
             : 'metasync_options';
         add_action('update_option_' . $option_hook, array($this, 'bust_sitemap_on_headless_change'), 10, 2);
         add_action('add_option_' . $option_hook, array($this, 'bust_sitemap_on_headless_add'), 10, 2);
+    }
+
+    /**
+     * Register option hooks that keep robots.txt in sync when the News or
+     * Video sitemap is disabled.
+     *
+     * Registered unconditionally (not gated on is_sitemap_enabled()) so the
+     * disable path is always observed, whichever code path writes the option
+     * (admin settings form, delete_sitemap(), MCP tools, WP-CLI, ...).
+     *
+     * @return void
+     */
+    public function register_robots_sync_hooks()
+    {
+        add_action('update_option_metasync_news_sitemap_settings', array($this, 'on_news_sitemap_settings_changed'), 10, 2);
+        add_action('add_option_metasync_news_sitemap_settings', array($this, 'on_news_sitemap_settings_changed'), 10, 2);
+        add_action('update_option_metasync_video_sitemap_settings', array($this, 'on_video_sitemap_settings_changed'), 10, 2);
+        add_action('add_option_metasync_video_sitemap_settings', array($this, 'on_video_sitemap_settings_changed'), 10, 2);
+    }
+
+    /**
+     * Remove the News sitemap `Sitemap:` line from robots.txt when the News
+     * sitemap is disabled.
+     *
+     * Mirrors the llms.txt disable-time robots.txt cleanup
+     * ({@see Metasync_Llms_Txt_Generator::on_settings_changed()}). Hooked on
+     * both update_option_ and add_option_; add_option passes ($option, $value),
+     * so only the second argument is used — it is the new value in both cases.
+     *
+     * Removal goes through remove_robots_sitemap_line(), which delegates to
+     * Metasync_Robots_Txt::remove_sitemap_url(): only the exact
+     * `Sitemap: <url>` line is dropped, a backup is written, and it is a no-op
+     * when the line is absent. Enabling is intentionally not handled here —
+     * generate_news_sitemap() re-adds the line once the sitemap is stored.
+     *
+     * @param mixed $old_value Previous option value (or option name for add_option).
+     * @param mixed $new_value New option value.
+     * @return void
+     */
+    public function on_news_sitemap_settings_changed($old_value, $new_value)
+    {
+        if (!is_array($new_value) || empty($new_value['enabled'])) {
+            $this->remove_robots_sitemap_line(home_url('/news-sitemap.xml'));
+        }
+    }
+
+    /**
+     * Remove the Video sitemap `Sitemap:` line from robots.txt when the Video
+     * sitemap is disabled.
+     *
+     * Mirrors the llms.txt disable-time robots.txt cleanup
+     * ({@see Metasync_Llms_Txt_Generator::on_settings_changed()}). Hooked on
+     * both update_option_ and add_option_; add_option passes ($option, $value),
+     * so only the second argument is used — it is the new value in both cases.
+     *
+     * Removal goes through remove_robots_sitemap_line(), which delegates to
+     * Metasync_Robots_Txt::remove_sitemap_url(): only the exact
+     * `Sitemap: <url>` line is dropped, a backup is written, and it is a no-op
+     * when the line is absent. Enabling is intentionally not handled here —
+     * generate_video_sitemap() re-adds the line once the sitemap is stored.
+     *
+     * @param mixed $old_value Previous option value (or option name for add_option).
+     * @param mixed $new_value New option value.
+     * @return void
+     */
+    public function on_video_sitemap_settings_changed($old_value, $new_value)
+    {
+        if (!is_array($new_value) || empty($new_value['enabled'])) {
+            $this->remove_robots_sitemap_line(home_url('/video-sitemap.xml'));
+        }
+    }
+
+    /**
+     * Reconcile robots.txt with the stored News/Video sitemap state.
+     *
+     * One-time companion to the option hooks above for installs that carry a
+     * stale line from before those hooks existed: the disable-time cleanup is
+     * event-driven, so a line left behind by an older build is dropped from
+     * the stored settings rather than from a new option write. Reuses the
+     * handlers verbatim — a disabled, absent or malformed stored value
+     * removes exactly that sitemap's line, an enabled one keeps it — so the
+     * sweep cannot diverge from what a fresh save would do.
+     *
+     * @return void
+     */
+    public function sweep_stale_news_video_robots_lines()
+    {
+        $this->on_news_sitemap_settings_changed(null, get_option('metasync_news_sitemap_settings', false));
+        $this->on_video_sitemap_settings_changed(null, get_option('metasync_video_sitemap_settings', false));
     }
 
     /**
@@ -1390,6 +1480,46 @@ class Metasync_Sitemap_Generator
     }
 
     /**
+     * Resolve which of the given post IDs are marked noindex, honoring both
+     * per-post storage forms.
+     *
+     * Noindex is stored under two keys: the _metasync_robots_index scalar
+     * ('noindex', written by the SEO sidebar and the MCP exclude tool) and
+     * the serialized metasync_common_robots array carrying
+     * 'noindex' => 'noindex' (classic Common Robots meta box). The frontend
+     * robots resolver honors both, so every sitemap consumer must too, or a
+     * post noindexed through one surface stays listed while its own pages
+     * declare noindex — the "Submitted URL marked noindex" Search Console
+     * report.
+     *
+     * One prepared query per batch instead of a get_post_meta() call per
+     * post; DISTINCT because a post noindexed through both keys matches
+     * twice. Shared by the main sitemap chunk loop, the news sitemap and
+     * the video sitemap so the three can never disagree on what "noindex"
+     * means.
+     *
+     * @param int[] $post_ids Post IDs to inspect.
+     * @return int[] IDs that are noindex.
+     */
+    public static function get_noindex_post_ids(array $post_ids)
+    {
+        global $wpdb;
+
+        if (empty($post_ids)) {
+            return [];
+        }
+
+        $post_ids = array_map('intval', $post_ids);
+
+        return array_map('intval', (array) $wpdb->get_col( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- sitemap build read — output is transient-cached with lifecycle bust hooks; these queries run only on cache rebuilds
+            $wpdb->prepare(
+                'SELECT DISTINCT post_id FROM ' . $wpdb->postmeta . ' WHERE post_id IN (' . implode(',', array_fill(0, count($post_ids), '%d')) . ") AND ((meta_key = 'metasync_common_robots' AND meta_value LIKE %s) OR (meta_key = '_metasync_robots_index' AND meta_value = 'noindex'))",
+                array_merge($post_ids, ['%"noindex";s:7:"noindex"%'])
+            )
+        ));
+    }
+
+    /**
      * Collect all URLs for the sitemap
      *
      * @return array Array of URL data
@@ -1577,21 +1707,13 @@ class Metasync_Sitemap_Generator
                 break;
             }
 
-            // Batch-resolve noindex status for the entire chunk in a single query.
-            // Mirrors is_post_noindex(): metasync_common_robots is a serialized array
-            // and a post is noindex when it contains 'noindex' => 'noindex'.
-            $post_ids = wp_list_pluck($posts, 'ID');
-            $post_ids = array_map('intval', $post_ids);
-            $noindex_pattern = '%"noindex";s:7:"noindex"%';
-            $noindex_args = array_merge($post_ids, [$noindex_pattern]);
-            $noindex_ids = (array) $wpdb->get_col( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- sitemap build read — output is transient-cached with lifecycle bust hooks; these queries run only on cache rebuilds
-                $wpdb->prepare(
-                    'SELECT post_id FROM ' . $wpdb->postmeta . " WHERE meta_key = 'metasync_common_robots' AND post_id IN (" . implode(',', array_fill(0, count($post_ids), '%d')) . ') AND meta_value LIKE %s',
-                    $noindex_args
-                )
-            );
-            $noindex_ids = array_map('intval', $noindex_ids);
-            $noindex_set = array_flip($noindex_ids);
+            // Batch-resolve noindex status for the entire chunk in a single
+            // query. Both per-post storage forms count — the serialized
+            // metasync_common_robots array (classic robots meta box) and the
+            // _metasync_robots_index scalar (SEO sidebar / MCP exclude tool);
+            // see get_noindex_post_ids().
+            $post_ids = array_map('intval', wp_list_pluck($posts, 'ID'));
+            $noindex_set = array_flip(self::get_noindex_post_ids($post_ids));
 
             // Yoast SEO Premium stores per-post redirects in post meta: a
             // published post whose own URL redirects elsewhere is in the same
@@ -1647,6 +1769,12 @@ class Metasync_Sitemap_Generator
             }
 
             foreach ($posts as $post) {
+                // Password-protected posts are gated by a password form for
+                // visitors and must not be advertised to crawlers.
+                if (!empty($post->post_password)) {
+                    continue;
+                }
+
                 if (isset($noindex_set[(int) $post->ID])) {
                     continue;
                 }
@@ -1730,7 +1858,7 @@ class Metasync_Sitemap_Generator
                 clean_post_cache((int) $chunk_post_id);
             }
 
-            unset($query, $posts, $noindex_ids, $noindex_set, $post_ids, $noindex_args, $prefetch, $primary_rows, $primary_args, $primary_keys, $chunk_post_ids, $yoast_ids, $yoast_redirect_set);
+            unset($query, $posts, $noindex_set, $post_ids, $prefetch, $primary_rows, $primary_args, $primary_keys, $chunk_post_ids, $yoast_ids, $yoast_redirect_set);
             $paged++;
         }
 

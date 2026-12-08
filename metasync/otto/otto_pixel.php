@@ -1296,6 +1296,15 @@ function metasync_otto_disable_sg_page_cache() {
     if (defined('WP_ROCKET_VERSION') || class_exists('WP_Rocket')) {
         return;
     }
+    # Load the core plugin-activation check if it is not loaded yet: core
+    # only loads wp-admin/includes/plugin.php on admin/AJAX requests, and this
+    # helper runs from the OTTO buffer callback at crash time, where a fatal
+    # inside the ob handler would cost us the no-store headers we are here to
+    # send. (Inline rather than metasync_is_plugin_active() so the function
+    # stays self-contained — the WP-498 unit harness extracts it standalone.)
+    if (!function_exists('is_plugin_active')) {
+        include_once ABSPATH . 'wp-admin/includes/plugin.php';
+    }
     if (!is_plugin_active('sg-cachepress/sg-cachepress.php')) {
         return;
     }
@@ -1497,9 +1506,27 @@ function metasync_otto_limit_response_cache($reason = '') {
 function metasync_otto_report_render_failure($reason, $message, $context = [], $level = 'error') {
     $url = '';
     if (!empty($_SERVER['HTTP_HOST']) && !empty($_SERVER['REQUEST_URI'])) {
-        $url = (is_ssl() ? 'https://' : 'http://')
-            . $_SERVER['HTTP_HOST']
-            . strtok(sanitize_text_field(wp_unslash($_SERVER['REQUEST_URI'])), '?');
+        # Canonical route from the home origin — never the raw Host header —
+        # so arbitrary-Host variants of one page cannot mint distinct
+        # throttle entries (and distinct Sentry reports). The route helper
+        # also collapses port, host-case, duplicate-slash, percent-encoded
+        # and dot-segment variants onto a single entry.
+        # @phpstan-ignore-next-line function.alreadyNarrowedType
+        if (method_exists('Metasync_Otto_Transient_Cache', 'current_request_url')
+            && class_exists('Metasync_Otto_Transient_Cache')) {
+            $route = Metasync_Otto_Transient_Cache::current_request_url();
+            # Round-trip through the shared key normalizer so trailing-slash
+            # and path-case variants also collapse onto one throttle entry.
+            $url = is_string($route)
+                ? (string) Metasync_Otto_Transient_Cache::normalize_cache_url($route)
+                : '';
+        } else {
+            # Auto-update window (cache class not loaded): the pre-fix shape.
+            $url = (is_ssl() ? 'https://' : 'http://')
+                . $_SERVER['HTTP_HOST']
+                . strtok(sanitize_text_field(wp_unslash($_SERVER['REQUEST_URI'])), '?');
+            $url = rtrim(strtolower($url), '/');
+        }
     }
 
     # Throttle: at most one report per reason+URL per 5 minutes. Requests without a

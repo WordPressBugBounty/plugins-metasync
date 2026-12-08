@@ -197,6 +197,8 @@ class Metasync_Admin
         add_filter('all_plugins',  array($this,'metasync_plugin_white_label'));
         add_filter( 'plugin_row_meta',array($this,'metasync_view_detials_url'),10,3);
         add_action('admin_enqueue_scripts', array($this, 'enqueue_whitelabel_update_icon_script'));
+        // Brand-neutral guidance inside this plugin's update row on the Plugins screen
+        add_action('in_plugin_update_message-' . plugin_basename(dirname(__DIR__) . '/metasync.php'), array($this, 'render_update_row_guidance'), 10, 2);
 
         // Display transient error/success messages for redirections
         add_action('admin_notices', array($this, 'display_redirection_messages'));
@@ -5772,43 +5774,284 @@ class Metasync_Admin
      * Display update warning banner if plugin update is available
      * Checks WordPress update API to see if a newer version is available
      *
+     * Standard tier: shown only on the plugin's own admin screens. Each admin
+     * can dismiss it for the version being shown (stored per user); the banner
+     * returns when a newer version becomes available.
+     *
+     * Escalated tier (install a minor version or more behind): shown on every
+     * wp-admin screen with softer notice-warning styling per core norms, and
+     * the dismissal lapses after one week for the same advertised version, so
+     * a severely outdated install cannot silence it forever. Dismissals
+     * recorded before the escalated tier existed carry no timestamp and are
+     * treated as already lapsed.
+     *
      * @since 1.0.0
      */
     public function display_update_warning_banner() {
+        if (!is_admin() || !Metasync::current_user_has_plugin_access()) {
+            return;
+        }
+
+        $current_page = isset($_GET['page']) ? sanitize_key(wp_unslash($_GET['page'])) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only page check to pick notices
+
         // Get the installed version from database
         $installed_version = get_option('metasync_version', '0.0.0');
-        
+
         // Get plugin basename for WordPress update API check
         // This is the plugin file path relative to plugins directory (e.g., 'metasync/metasync.php')
         $plugin_file = plugin_basename(plugin_dir_path(dirname(__FILE__)) . 'metasync.php');
-        
+
         // Get WordPress update plugins transient (contains available updates)
         $update_plugins = get_site_transient('update_plugins');
-        
+
         // Check if update information exists and if our plugin has an update available
-        if ($update_plugins && isset($update_plugins->response) && isset($update_plugins->response[$plugin_file])) {
-            $update_info = $update_plugins->response[$plugin_file];
-            $latest_version = isset($update_info->new_version) ? $update_info->new_version : '';
-            
-            // Compare installed version with latest available version
-            if ($latest_version && version_compare($installed_version, $latest_version, '<')) {
-                // Get the plugin name using centralized method
-                $plugin_name = Metasync::get_effective_plugin_name();
-                
-                // Show admin notice with plugin name included in the message
-                printf(
-                    '<div class="notice notice-error is-dismissible">
-                        <p>
-                        <b>Warning from %s</b><br>
-                        A new version of %s is available. Please update to the latest version to ensure compatibility and access new features.
-                        For any inquiries, contact support.
-                        </p>
-                    </div>',
-                    esc_html($plugin_name),
-                    esc_html($plugin_name)
-                );
+        if (!($update_plugins && isset($update_plugins->response) && isset($update_plugins->response[$plugin_file]))) {
+            return;
+        }
+
+        $update_info = $update_plugins->response[$plugin_file];
+        $latest_version = isset($update_info->new_version) && is_string($update_info->new_version) ? $update_info->new_version : '';
+
+        // Compare installed version with latest available version
+        if (!($latest_version && version_compare($installed_version, $latest_version, '<'))) {
+            return;
+        }
+
+        // Escalation tier: installs a minor version or more behind advertise
+        // the banner on every wp-admin screen, because those users often never
+        // open the plugin's own dashboard at all.
+        $critical_gap = Metasync::is_version_minor_or_more_behind($installed_version, $latest_version);
+
+        // Only on the plugin's own screens, so the banner does not repeat on
+        // every wp-admin page. Same guard shape the feedback notice uses, with
+        // an exact-or-hyphen match so a same-prefix third-party page (e.g.
+        // "<slug>pro") cannot pick the banner up. The escalated tier above is
+        // the single exception and bypasses this scoping.
+        if ($current_page !== self::$page_slug && strpos($current_page, self::$page_slug . '-') !== 0) {
+            if (!$critical_gap) {
+                return;
             }
         }
+
+        // Sticky per-user dismissal: record which version the admin dismissed
+        // the banner for. The banner returns when a newer version is released.
+        $user_id = get_current_user_id();
+        if (!$user_id) {
+            return;
+        }
+        $dismissal_meta_key = 'metasync_update_notice_dismissed_version';
+
+        if (isset($_GET['metasync_dismiss_update_notice'], $_GET['_wpnonce'])
+            && wp_verify_nonce(
+                sanitize_text_field(wp_unslash($_GET['_wpnonce'])),
+                'metasync_dismiss_update_notice'
+            )
+        ) {
+            // The nonce authenticates the click, and the version is read from
+            // the server-side update data rather than the URL: prerelease
+            // suffixes (e.g. "-beta1") survive intact, and a stale link can
+            // only ever record the version currently being advertised.
+            update_user_meta($user_id, $dismissal_meta_key, (string) $latest_version);
+            update_user_meta($user_id, 'metasync_update_notice_dismissed_at', time());
+        }
+
+        $dismissed_version = (string) get_user_meta($user_id, $dismissal_meta_key, true);
+        if ($dismissed_version !== '' && version_compare($dismissed_version, $latest_version, '>=')) {
+            // The per-version sticky dismissal stands for the standard tier.
+            // In the escalated tier the same dismissal lapses after one week,
+            // so a severely outdated install cannot silence the banner for
+            // the same advertised version forever.
+            if (!$critical_gap) {
+                return;
+            }
+            $dismissed_at = (int) get_user_meta($user_id, 'metasync_update_notice_dismissed_at', true);
+            // A missing timestamp means the dismissal predates the escalated
+            // tier: treat it as already lapsed so exactly this population
+            // (dismissed long ago, still far behind) sees the banner again.
+            if ($dismissed_at > 0 && (time() - $dismissed_at) < WEEK_IN_SECONDS) {
+                return;
+            }
+        }
+
+        // One-click "enable auto-updates" action, processed here like the
+        // dismissal above (nonce and capability guarded inside the helper).
+        // Links below are built from the cleaned URL so the action's query
+        // args do not persist across further navigation.
+        $auto_updates_just_enabled = $this->maybe_enable_auto_updates($plugin_file);
+        $clean_url = remove_query_arg(array('metasync_enable_auto_updates', '_wpnonce'));
+        $auto_update_cta = '';
+        if ($this->auto_updates_offer_available($plugin_file)) {
+            $auto_update_cta = sprintf(
+                '<a class="button button-secondary" href="%s">%s</a> ',
+                esc_url(wp_nonce_url(add_query_arg('metasync_enable_auto_updates', '1', $clean_url), 'metasync_enable_auto_updates')),
+                esc_html__('Enable automatic updates', 'metasync')
+            );
+        } elseif ($auto_updates_just_enabled) {
+            $auto_update_cta = sprintf(
+                '<span style="color:#00a32a; font-weight:600;">%s</span> ',
+                esc_html__('Automatic updates enabled.', 'metasync')
+            );
+        }
+
+        // Get the plugin name using centralized method
+        $plugin_name = Metasync::get_effective_plugin_name();
+        $dismiss_url = wp_nonce_url(
+            add_query_arg('metasync_dismiss_update_notice', $latest_version, $clean_url),
+            'metasync_dismiss_update_notice'
+        );
+        // The CTA is composed of escaped parts, but it must still be run
+        // through an escaping function at output (plugin-check contract).
+        $cta_allowed_html = array(
+            'a' => array('class' => true, 'href' => true),
+            'span' => array('style' => true),
+        );
+
+        if ($critical_gap) {
+            // Escalated copy for installs a minor version or more behind.
+            // notice-warning (not notice-error): the banner now renders on
+            // every wp-admin screen, and core reserves red for "something is
+            // broken".
+            $heading = sprintf(
+                /* translators: %s: plugin name. */
+                __('%s is out of date', 'metasync'),
+                $plugin_name
+            );
+            $body = sprintf(
+                /* translators: 1: installed version, 2: available version. */
+                __('Your site is running version %1$s while version %2$s is available. The update includes important fixes for known issues that can affect how search engines see your site.', 'metasync'),
+                $installed_version,
+                $latest_version
+            );
+            printf(
+                '<div class="notice notice-warning">
+                    <p>
+                    <b>%1$s</b><br>
+                    %2$s
+                    </p>
+                    <p><a class="button button-primary" href="%3$s">%4$s</a> %5$s<a href="%6$s">%7$s</a></p>
+                </div>',
+                esc_html($heading),
+                esc_html($body),
+                esc_url(admin_url('update-core.php')),
+                esc_html__('Update now', 'metasync'),
+                wp_kses($auto_update_cta, $cta_allowed_html),
+                esc_url($dismiss_url),
+                esc_html__('Dismiss this notice', 'metasync')
+            );
+            return;
+        }
+
+        // Show admin notice with plugin name included in the message
+        printf(
+            '<div class="notice notice-error">
+                <p>
+                <b>Warning from %s</b><br>
+                A new version of %s is available. Please update to the latest version to ensure compatibility and access new features.
+                For any inquiries, contact support.
+                </p>
+                <p>%s<a href="%s">%s</a></p>
+            </div>',
+            esc_html($plugin_name),
+            esc_html($plugin_name),
+            wp_kses($auto_update_cta, $cta_allowed_html),
+            esc_url($dismiss_url),
+            esc_html__('Dismiss this notice', 'metasync')
+        );
+    }
+
+    /**
+     * Render extra brand-neutral guidance inside this plugin's update row.
+     *
+     * Hooked to `in_plugin_update_message-{plugin}`, which WordPress fires
+     * when it prints the "There is a new version..." row on the Plugins
+     * screen. (The Updates screen, update-core.php, prints the readme
+     * Upgrade Notice instead — see the readme head.) The update data itself
+     * is never modified — only extra message markup is printed.
+     *
+     * @param array  $plugin_data Plugin row data from WordPress (carries the
+     *                            authoritative installed version).
+     * @param object $response    Update response object from wordpress.org.
+     */
+    public function render_update_row_guidance($plugin_data, $response) {
+        $latest_version = isset($response->new_version) && is_string($response->new_version) ? $response->new_version : '';
+        // Prefer the row's own version data: the stored option can lag behind
+        // a manual file overwrite.
+        $installed_version = isset($plugin_data['Version']) && is_string($plugin_data['Version'])
+            ? $plugin_data['Version']
+            : get_option('metasync_version', '0.0.0');
+
+        if ($latest_version !== '' && Metasync::is_version_minor_or_more_behind($installed_version, $latest_version)) {
+            printf(
+                '<br><span style="color:#d63638; font-weight:600;">%s</span>',
+                esc_html__('This install is significantly out of date. The available update includes important fixes for known issues — updating is strongly recommended.', 'metasync')
+            );
+            return;
+        }
+
+        printf(
+            '<br><span style="font-weight:600;">%s</span>',
+            esc_html__('This update includes fixes and improvements. Your settings are preserved when updating.', 'metasync')
+        );
+    }
+
+    /**
+     * Process the "Enable automatic updates" action from the update banner.
+     *
+     * Mirrors how WordPress core's own per-plugin toggle records state (the
+     * `auto_update_plugins` site option), so the Plugins screen and core's
+     * update cron see the same value. Capability and nonce guarded; carries
+     * the same eligibility guards as auto_updates_offer_available(); safe to
+     * call on every admin request.
+     *
+     * @param string $plugin_file Plugin basename, e.g. 'metasync/metasync.php'.
+     * @return bool True when automatic updates are enabled for the plugin
+     *              after this call (including when this call enabled them).
+     */
+    private function maybe_enable_auto_updates($plugin_file) {
+        if (is_multisite() || !current_user_can('update_plugins')) {
+            return false;
+        }
+        if (!(function_exists('wp_is_auto_update_enabled_for_type') && wp_is_auto_update_enabled_for_type('plugin'))) {
+            return false;
+        }
+        if (!(isset($_GET['metasync_enable_auto_updates'], $_GET['_wpnonce'])
+            && wp_verify_nonce(
+                sanitize_text_field(wp_unslash($_GET['_wpnonce'])),
+                'metasync_enable_auto_updates'
+            ))
+        ) {
+            return false;
+        }
+
+        $enabled = (array) get_site_option('auto_update_plugins', array());
+        if (!in_array($plugin_file, $enabled, true)) {
+            $enabled[] = $plugin_file;
+            update_site_option('auto_update_plugins', $enabled);
+        }
+        return true;
+    }
+
+    /**
+     * Whether the banner should offer the one-click "Enable automatic
+     * updates" action on this install.
+     *
+     * Offered only where WordPress supports per-plugin auto-updates (5.5+
+     * with the feature enabled), on single sites (on multisite the toggle is
+     * a network-level decision), and while the current user could flip the
+     * toggle themselves. Hidden once the plugin is already covered.
+     *
+     * @param string $plugin_file Plugin basename, e.g. 'metasync/metasync.php'.
+     * @return bool True when the action should be offered.
+     */
+    private function auto_updates_offer_available($plugin_file) {
+        if (is_multisite() || !current_user_can('update_plugins')) {
+            return false;
+        }
+        if (!(function_exists('wp_is_auto_update_enabled_for_type') && wp_is_auto_update_enabled_for_type('plugin'))) {
+            return false;
+        }
+        $enabled = (array) get_site_option('auto_update_plugins', array());
+        return !in_array($plugin_file, $enabled, true);
     }
 
 

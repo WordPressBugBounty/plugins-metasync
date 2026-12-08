@@ -441,6 +441,15 @@ class Metasync_Custom_Pages
             }
         }
 
+        // Password-protected pages must never leak their raw HTML to visitors
+        // who do not have the password. Fall through to the normal WordPress
+        // template, which renders the password form via the_content() until the
+        // visitor submits the correct password (post password cookie check is
+        // done inside post_password_required()).
+        if (post_password_required($post)) {
+            return;
+        }
+
         // Retrieve HTML content
         $html_content = get_post_meta($post->ID, self::META_HTML_CONTENT, true);
 

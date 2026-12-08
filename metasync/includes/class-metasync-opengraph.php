@@ -1374,7 +1374,19 @@ class Metasync_OpenGraph {
         if ($canonical_override !== '') {
             $og_url = esc_url($canonical_override);
         } else {
-            $og_url = get_post_meta($post->ID, '_metasync_og_url', true) ?: $this->get_canonical_url($post);
+            # On a paged singular view (a nextpage split or comment pages) the
+            # persisted _metasync_og_url row is the page-1 permalink, so using
+            # it would name page 1 as the object while the canonical tag names
+            # page N. Derive the paged og:url from core's wp_get_canonical_url()
+            # instead, the same source the canonical tag uses; a paged request
+            # on a single-page post (or core failing to resolve) falls back to
+            # the persisted row below.
+            $paged_url = $this->paged_og_url($post);
+            if ($paged_url !== '') {
+                $og_url = $paged_url;
+            } else {
+                $og_url = get_post_meta($post->ID, '_metasync_og_url', true) ?: $this->get_canonical_url($post);
+            }
 
             # On a headless site the rendered page is not the public page, so
             # an own-host og:url must name the frontend. Applied at the single
@@ -2197,6 +2209,36 @@ class Metasync_OpenGraph {
         }
 
         return false;
+    }
+
+    /**
+     * Resolve og:url for a paged singular view (a nextpage split or comment
+     * pages), or an empty string when the request is not paged, when core's
+     * resolver is unavailable, or when core cannot resolve a canonical (false).
+     *
+     * Kept separate from get_canonical_url() on purpose: that method also feeds
+     * update_opengraph_url(), which persists the page-1 permalink as the
+     * object's og:url row. Paged emission is a view concern, so the persisted
+     * row must stay the page-1 URL and the paged form is resolved at render
+     * time only.
+     *
+     * @param WP_Post $post Current post.
+     * @return string Paged canonical URL, or an empty string.
+     */
+    protected function paged_og_url($post) {
+        if (!function_exists('get_query_var') || !function_exists('wp_get_canonical_url')) {
+            return '';
+        }
+
+        $page = (int) get_query_var('page', 1);
+        $cpage = (int) get_query_var('cpage', 1);
+        if ($page <= 1 && $cpage <= 1) {
+            return '';
+        }
+
+        $core_canonical = wp_get_canonical_url($post);
+
+        return is_string($core_canonical) ? $core_canonical : '';
     }
 
     /**

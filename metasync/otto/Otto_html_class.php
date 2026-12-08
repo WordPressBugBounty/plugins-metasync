@@ -1150,9 +1150,11 @@ Class Metasync_otto_html{
                 if ($type === 'title') {
                     $new_value = htmlspecialchars($value, ENT_QUOTES, 'UTF-8');
                     $title_tag = '<title>' . $new_value . '</title>';
-                    $result_html = preg_replace_callback('/<title[^>]*>.*?<\/title>/is', function ($m) use ($title_tag) {
-                        return $title_tag;
-                    }, $result_html, 1);
+                    # Head-scoped: replaces the head title, or inserts after
+                    # <head> when the head has none. A document-wide limit-1
+                    # regex here used to overwrite an inline SVG's
+                    # accessibility <title> on title-less pages (WP-1086).
+                    $result_html = $this->replace_title_in_head($result_html, $title_tag);
                 } elseif ($type === 'meta') {
                     $name = $item['name'] ?? '';
                     $property = $item['property'] ?? '';
@@ -1330,10 +1332,6 @@ Class Metasync_otto_html{
         # (e.g. checkmark content:"✓") doesn't mojibake on cached responses.
         $result_html = $this->ensure_early_charset_meta($result_html);
 
-        # undo double-encoded numeric/hex character references produced by the
-        # bundled simplehtmldom serializer from attributes like data-x-icon-s="&#xf3c5".
-        $result_html = $this->repair_double_encoded_entities($result_html);
-
         return $result_html;
     }
 
@@ -1450,9 +1448,33 @@ Class Metasync_otto_html{
      * (Themeco X/Cornerstone) therefore become "&amp;#xf3c5", so the browser
      * prints the literal text instead of drawing the icon glyph.
      *
-     * Restores only NUMERIC and HEX character references (&#NNN; / &#xHHHH;).
-     * Bare ampersands in query strings (?a=1&b=2 -> ?a=1&amp;b=2) and named
-     * entities are intentionally left escaped.
+     * Repairs ONLY the form the serializer can actually produce: references
+     * WITHOUT a terminating semicolon. HtmlDocument::load() decodes every
+     * attribute value with html_entity_decode(), which requires the semicolon
+     * - so "&#169;" is decoded to the character on load and can never come
+     * back as "&amp;#169;". An "&amp;#NNN;" in the output was therefore
+     * written by the author on purpose (code samples, documentation,
+     * tutorials) and must survive byte-identical, exactly as the same page
+     * is served without OTTO. Bare ampersands in query strings
+     * (?a=1&b=2 -> ?a=1&amp;b=2) and named entities are left escaped too.
+     *
+     * Residual ambiguity, accepted: a semicolon-LESS reference inside author
+     * text ("<p>how to write an icon: &amp;#xf3c5</p>") is byte-identical to
+     * the serializer artifact and is repaired too - the same bias the pass
+     * has always had, inherent to byte-level repair.
+     *
+     * Closed <script>/<style> bodies and comments are shielded first: the
+     * parser treats them as raw text and never re-encodes them (HtmlElement::
+     * isRawTextElement()), so any "&amp;#" there was written by the author.
+     * An unterminated "<script>" at end of input stays unmasked (truncated
+     * pages), matching the pre-existing behavior.
+     * <textarea>/<noscript> content IS decoded and re-encoded like normal
+     * text, so the semicolon rule already covers them without shielding.
+     * Shield limitation, accepted (same as repair_query_string_ampersands):
+     * a literal "<script>" inside a quoted attribute value also opens a mask,
+     * and "</script >" with inner whitespace does not close one for the mask
+     * regex - content in such a span is preserved byte-identical but not
+     * repaired.
      *
      * @param string $html Serialized HTML from save()/outertext.
      * @return string
@@ -1462,7 +1484,49 @@ Class Metasync_otto_html{
         if (!is_string($html) || strpos($html, '&amp;#') === false) {
             return $html;
         }
-        return preg_replace('/&amp;(#x[0-9a-fA-F]+;?|#[0-9]+;?)/', '&$1', $html);
+
+        # Shield raw-text regions and comments before touching anything: the
+        # parser never re-encodes them, so their bytes are all author content.
+        $shielded = array();
+        $masked = preg_replace_callback(
+            '/<(script|style)\b[^>]*>.*?<\/\1>|<!--.*?-->/is',
+            function ($m) use (&$shielded) {
+                $token = '<!--METASYNC_DEE_' . count($shielded) . '-->';
+                $shielded[$token] = $m[0];
+                return $token;
+            },
+            $html
+        );
+
+        # preg_* returns null on a PCRE failure; keep the original document.
+        if ($masked === null) {
+            return $html;
+        }
+
+        # The lookaheads reject a trailing ';', keeping author-escaped
+        # references ("&amp;#169;") intact while repairing the semicolon-less
+        # serializer artifact ("&amp;#xf3c5" -> "&#xf3c5"). Each branch's
+        # lookahead mirrors the browser's munch rule for that radix: hex
+        # consumption continues through hex letters, decimal consumption
+        # stops at any non-digit - so "&#169abc" repairs to "&#169abc"
+        # (renders "(c)abc"), exactly what the non-OTTO page does. The hex
+        # prefix accepts both cases ("#x" and "#X"; HTML5 allows either).
+        # The branch-reset group "(?|" keeps $1 identical across branches.
+        $repaired = preg_replace(
+            '/(?|&amp;(#[xX][0-9a-fA-F]+)(?![0-9a-fA-F;])|&amp;(#[0-9]+)(?![0-9;]))/',
+            '&$1',
+            $masked
+        );
+
+        if ($repaired === null) {
+            return $html;
+        }
+
+        if (empty($shielded)) {
+            return $repaired;
+        }
+
+        return strtr($repaired, $shielded);
     }
 
     /**
@@ -2631,23 +2695,18 @@ Class Metasync_otto_html{
         );
         if (!empty($resolved_title['value'])) {
             $title_tag = '<title>' . htmlspecialchars($resolved_title['value'], ENT_QUOTES, 'UTF-8') . '</title>';
-            $count = 0;
-            $replaced = preg_replace_callback('/<title[^>]*>.*?<\/title>/is', function ($m) use ($title_tag) {
-                return $title_tag;
-            }, $html, 1, $count);
-            if ($count > 0) {
-                $html = $replaced;
-            } elseif (stripos($html, '<title') === false) {
-                $html = preg_replace_callback('/(<head[^>]*>)/i', function ($m) use ($title_tag) {
-                    return $m[1] . "\n" . $title_tag;
-                }, $html, 1);
-            }
+            # Head-scoped: replaces the head title, or inserts after <head>
+            # when the head has none. The old document-wide limit-1 regex
+            # overwrote an inline SVG's accessibility <title> on title-less
+            # pages, and the stripos('<title') check below it was fooled by
+            # body titles too (WP-1086).
+            $html = $this->replace_title_in_head($html, $title_tag);
         }
 
         # If no MetaSync/OTTO value exists, retain the native SEO title. A theme
         # can omit <title> entirely, so synthesize the native WordPress title as
         # the final safety net rather than returning a document without one.
-        if (preg_match('/<head\b[^>]*>.*?<title\b[^>]*>.*?<\/title>/is', $html) === 0) {
+        if (!$this->head_has_title($html)) {
             $fallback_title = '';
             try {
                 $fallback_title = function_exists('wp_get_document_title')
@@ -2660,9 +2719,10 @@ Class Metasync_otto_html{
                 $fallback_title = get_the_title($post_id) . ' | ' . get_bloginfo('name');
             }
             $title_tag = '<title>' . htmlspecialchars($fallback_title, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8', false) . '</title>';
-            $html = preg_replace_callback('/(<head[^>]*>)/i', function ($m) use ($title_tag) {
-                return $m[1] . "\n" . $title_tag;
-            }, $html, 1);
+            # Head-scoped insert: the old '/(<head[^>]*>)/i' regex matched
+            # '<header>' too and could write a title into the body of a
+            # head-less document (WP-1086). No closed head -> left untouched.
+            $html = $this->replace_title_in_head($html, $title_tag);
         }
 
         # Description — replace the resolved page description into the SEO
@@ -2944,8 +3004,11 @@ Class Metasync_otto_html{
     # function to handle the page title
     function replace_title($title_data){
 
-        # find the title
-        $title = $this->dom->find('title', 0) ?? false;
+        # find the title. Head-scoped ('head title', not any 'title'): an
+        # unscoped find() returns the first inline SVG's accessibility <title>
+        # when the head has none, and OTTO's page title overwrote the icon's
+        # accessible name (WP-1086).
+        $title = $this->dom->find('head title', 0) ?? false;
 
         # if none
         if($title === false){
@@ -2960,8 +3023,8 @@ Class Metasync_otto_html{
             $this->cached_elements['imgs'] = $preserved_imgs;
         }
 
-        # Get fresh title element reference
-        $title_fresh = $this->dom->find('title', 0);
+        # Get fresh title element reference (head-scoped, see above)
+        $title_fresh = $this->dom->find('head title', 0);
 
         if ($title_fresh) {
             # Use outertext for replacement
@@ -3057,6 +3120,263 @@ Class Metasync_otto_html{
 
         # save and reload DOM
         $this->save_reload();
+    }
+
+    /**
+     * Mask regions whose title-shaped content must never be read or rewritten:
+     * <script>...</script> spans (a JS string can legitimately contain
+     * '<title>x</title>'), HTML comments (commented-out templates), and
+     * <svg>...</svg> spans (accessibility names, hidden sprite sheets).
+     * Returns [masked, placeholder_map]; restore with strtr($masked, $map).
+     *
+     * One alternation scan, earliest match wins: a comment containing
+     * '<script>' is masked as a comment, a script containing '<!--' as a
+     * script. Placeholders carry a per-call random token so a literal
+     * placeholder-looking string in the page can never collide with them.
+     *
+     * Known limitation (same as deduplicate_title_tags(), pre-existing): a
+     * lazy match stops at the first closing tag of its kind, so for an <svg>
+     * nested inside an outer <svg> only the span from the outer opener to the
+     * inner closer is masked - the outer svg's tail (its own accessibility
+     * <title>) stays exposed. Real sprite sheets use <symbol> and are fine.
+     *
+     * @param  string $html
+     * @return array{0: string, 1: array<string, string>} [masked, placeholders]
+     */
+    private function mask_untouchable_spans($html) {
+        $placeholders = array();
+        $token        = bin2hex(random_bytes(4));
+        $masked = preg_replace_callback(
+            '/<script\\b[^>]*>.*?<\\/script\\s*>|<!--.*?-->|<svg\\b[^>]*>.*?<\\/svg\\s*>/is',
+            function ($m) use (&$placeholders, $token) {
+                $placeholder = '__METASYNC_OTTO_MASK_' . $token . '_' . count($placeholders) . '__';
+                $placeholders[$placeholder] = $m[0];
+                return $placeholder;
+            },
+            $html
+        );
+        return array($masked, $placeholders);
+    }
+
+    /**
+     * The byte intervals of complete <script>...</script> and comment spans
+     * at or after $from, in one leftmost-first pass - the same span set
+     * mask_untouchable_spans() masks.
+     *
+     * @param  string $html
+     * @param  int    $from
+     * @return array<int, array{0: int, 1: int}> [start, end)
+     */
+    private function masked_span_intervals($html, $from) {
+        $intervals = array();
+        # Same span set as mask_untouchable_spans() minus the svg branch:
+        # svg spans stay in the mask for title reads/writes, but a literal
+        # '</head' inside one must not truncate the head block scan either.
+        if (preg_match_all('/<script\\b[^>]*>.*?<\\/script\\s*>|<!--.*?-->|<svg\\b[^>]*>.*?<\\/svg\\s*>/is', $html, $m, PREG_OFFSET_CAPTURE, $from)) {
+            foreach ($m[0] as $pair) {
+                $intervals[] = array($pair[1], $pair[1] + strlen($pair[0]));
+            }
+        }
+        return $intervals;
+    }
+
+    /**
+     * The byte offset of the first occurrence of $needle at or after $from
+     * that is a real tag candidate: not inside a <script>...</script> span or
+     * an HTML comment, and (when $require_boundary) followed by '>',
+     * whitespace or end of string. Returns false when no candidate remains.
+     *
+     * The span check matters because a literal '</head>' inside an inline
+     * script string, or a commented-out head template, must never end (or
+     * start) the head block. Span membership is tested against intervals
+     * computed once per call (masked_span_intervals), not by re-scanning the
+     * prefix per candidate, so pages whose head scripts contain many
+     * '</head'-shaped strings stay linear.
+     *
+     * @param  string $html
+     * @param  string $needle
+     * @param  int    $from
+     * @param  bool   $require_boundary
+     * @return int|false
+     */
+    private function scan_head_candidate($html, $needle, $from, $require_boundary) {
+        $intervals  = $this->masked_span_intervals($html, $from);
+        $iv_count   = count($intervals);
+        $iv_idx     = 0;
+        $needle_len = strlen($needle);
+        $pos = $from;
+        while (($cand = stripos($html, $needle, $pos)) !== false) {
+            $pos = $cand + $needle_len;
+            if ($require_boundary) {
+                $next = isset($html[$cand + $needle_len]) ? $html[$cand + $needle_len] : '';
+                if (!($next === '>' || $next === '' || ctype_space($next))) {
+                    continue;
+                }
+            }
+            # Candidates arrive in ascending offset order, so a monotonic
+            # cursor keeps span membership O(1) per candidate: walk past
+            # every interval that ends at or before it, then it is masked
+            # only if the next interval still straddles it. Thousands of
+            # spans (comment templates holding fake '</head' strings) stay
+            # linear.
+            while ($iv_idx < $iv_count && $intervals[$iv_idx][1] <= $cand) {
+                $iv_idx++;
+            }
+            if ($iv_idx < $iv_count && $cand > $intervals[$iv_idx][0]) {
+                continue;
+            }
+            # Outside every complete span: the region between the last span
+            # end before $cand and $cand itself must not open a span it
+            # never closes (a trailing unterminated '<!--' or '<script').
+            $tail_start = $iv_idx > 0 ? $intervals[$iv_idx - 1][1] : $from;
+            if ($tail_start < $cand) {
+                $tail = substr($html, $tail_start, $cand - $tail_start);
+                if (preg_match('/<script\\b[^>]*>|<!--/i', $tail)) {
+                    continue;
+                }
+            }
+            return $cand;
+        }
+        return false;
+    }
+
+    /**
+     * Split the document at the end of its <head> block.
+     *
+     * Returns [head_block, rest]: head_block is everything from the start of
+     * the document up to and including the closing </head> tag, rest is the
+     * remainder. Without a closed <head> block the head part is '' and callers
+     * must leave the document's titles alone rather than risk rewriting a body
+     * title (inline SVG <title> accessibility names, WP-1086).
+     *
+     * Candidates inside <script> spans and comments are skipped by
+     * scan_head_candidate(), so literal head tags inside head scripts or
+     * commented-out templates cannot truncate or start the head block. A
+     * <header> element never matches '<head' because of the boundary check.
+     *
+     * Degrading case: a head whose only span openers never close (an
+     * unterminated '<script>' or '<!--', or an XHTML-style self-closing
+     * '<script src="..."/>') yields '' and callers leave the document's
+     * titles alone. That matches HTML5 parsing, where a self-closing script
+     * tag stays open until a real '</script>'; themes always emit a real
+     * head.
+     *
+     * @param  string $html Full HTML document.
+     * @return string[] [head_block, rest]
+     */
+    private function split_at_head($html) {
+        $head_open = $this->scan_head_candidate($html, '<head', 0, true);
+        if ($head_open === false) {
+            return ['', $html];
+        }
+        $head_close = $this->scan_head_candidate($html, '</head', $head_open, true);
+        if ($head_close === false) {
+            return ['', $html];
+        }
+        $head_close_end = strpos($html, '>', $head_close);
+        if ($head_close_end === false) {
+            return ['', $html];
+        }
+        # Anything but whitespace between '</head' and its '>' means this is
+        # not a real closing tag (e.g. '</head' followed by other markup);
+        # degrade to unchanged.
+        if (strlen(trim(substr($html, $head_close + 6, $head_close_end - $head_close - 6))) !== 0) {
+            return ['', $html];
+        }
+        return [
+            substr($html, 0, $head_close_end + 1),
+            substr($html, $head_close_end + 1),
+        ];
+    }
+
+    /**
+     * Replace the first document title inside <head> with $title_tag, or
+     * insert it right after the <head> tag when <head> holds no <title>.
+     *
+     * The body is left byte-identical. deduplicate_title_tags() is already
+     * head-scoped, but the title REPLACEMENT sites were document-wide regexes
+     * with limit 1: on a page whose head has no title (theme without title-tag
+     * support, or a blocked SEO plugin), the first match was an inline SVG's
+     * accessibility <title>, so OTTO's page title overwrote an icon's
+     * accessible name. Everything title-shaped outside <head> stays untouched.
+     *
+     * The substitution goes through preg_replace_callback so a '$' in the
+     * title can never be read as a backreference.
+     *
+     * @param  string $html      Full HTML document.
+     * @param  string $title_tag A complete '<title>...</title>' tag.
+     * @return string
+     */
+    private function replace_title_in_head($html, $title_tag) {
+        list($head_block, $rest) = $this->split_at_head($html);
+        if ($head_block === '') {
+            # No closed <head>: leave the document untouched rather than risk
+            # rewriting a body title.
+            return $html;
+        }
+        # Mask script/comment/SVG spans so neither path can touch a title that
+        # is not a real document title (a ghost title in a comment sits inside
+        # head_block's document prefix, a JS string can carry its own, and a
+        # hidden sprite sheet keeps accessibility names in head).
+        list($scan, $placeholders) = $this->mask_untouchable_spans($head_block);
+        $count = 0;
+        $scan = preg_replace_callback('/<title\\b[^>]*>.*?<\\/title\\s*>/is', function ($m) use ($title_tag) {
+            return $title_tag;
+        }, $scan, 1, $count);
+        if ($count === 0) {
+            # <head> has no <title>: insert one right after the <head> tag,
+            # anchored at the match. A length-based splice would be wrong: the
+            # doctype sits before <head> inside head_block, so cutting
+            # strlen('<head>') bytes from the start deletes the document
+            # prefix. Attribute values may contain '>' (<head data-x="a>b">),
+            # so the open-tag pattern is attribute-aware: quoted values are
+            # consumed whole, and only bare non-quote characters may stop at
+            # the real '>'.
+            $scan = preg_replace_callback('/<head\\b(?:(?:"[^"]*"|\'[^\']*\'|[^>"\'])*)?>/is', function ($m) use ($title_tag) {
+                return $m[0] . "\n" . $title_tag;
+            }, $scan, 1, $count);
+            if ($count === 0) {
+                return $html;
+            }
+        }
+        return strtr($scan, $placeholders) . $rest;
+    }
+
+    /**
+     * Whether the document's <head> block contains a <title> tag. Title tags
+     * outside <head> (inline SVG accessibility names) do not count, so a body
+     * icon can no longer make a title-less page look titled (WP-1086).
+     *
+     * @param  string $html Full HTML document.
+     * @return bool
+     */
+    private function head_has_title($html) {
+        list($head_block) = $this->split_at_head($html);
+        if ($head_block === '') {
+            return false;
+        }
+        list($scan) = $this->mask_untouchable_spans($head_block);
+        return (bool) preg_match('/<title\\b[^>]*>.*?<\\/title\\s*>/is', $scan);
+    }
+
+    /**
+     * The document title text from <head> ('' when <head> holds none). Titles
+     * outside <head> are never read, so an inline SVG's accessibility name can
+     * no longer leak into og:title/twitter:title (WP-1086).
+     *
+     * @param  string $html Full HTML document.
+     * @return string Raw inner text of the first <title> in <head>.
+     */
+    private function read_title_from_head($html) {
+        list($head_block) = $this->split_at_head($html);
+        if ($head_block === '') {
+            return '';
+        }
+        list($scan) = $this->mask_untouchable_spans($head_block);
+        if (preg_match('/<title\\b[^>]*>(.*?)<\\/title\\s*>/is', $scan, $m)) {
+            return $m[1];
+        }
+        return '';
     }
 
     /**
@@ -3338,10 +3658,14 @@ Class Metasync_otto_html{
         $otto_effective_title = '';
         if ($seo_plugin_active) {
             $handler = Metasync_SEO_Conflict_Handler::get_instance();
+            # Read from <head> only: the old document-wide regex could pick up
+            # the first inline SVG's accessibility <title> on title-less pages
+            # and turn it into the social title (WP-1086).
+            $head_title = $this->read_title_from_head($html);
             if ($handler->otto_has_live_suggestions()
-                && preg_match('/<title[^>]*>(.*?)<\/title>/is', $html, $title_match)
+                && $head_title !== ''
             ) {
-                $otto_effective_title = trim(wp_strip_all_tags(html_entity_decode($title_match[1], ENT_QUOTES, 'UTF-8')));
+                $otto_effective_title = trim(wp_strip_all_tags(html_entity_decode($head_title, ENT_QUOTES, 'UTF-8')));
             }
         }
 
@@ -4080,7 +4404,7 @@ Class Metasync_otto_html{
             'head'      => $this->dom->find('head', 0),
             'body'      => $this->dom->find('body', 0),
             'footer'    => $this->dom->find('footer', 0),
-            'title'     => $this->dom->find('title', 0),
+            'title'     => $this->dom->find('head title', 0),
             # <image> too: Showit emits <image srcset="..."></image> instead
             # of <img>. SVG <image> uses href, so it never yields a candidate.
             'imgs'      => $this->dom->find('img, image'),
@@ -4301,10 +4625,6 @@ Class Metasync_otto_html{
                 $result_html = $this->dom->save();
             }
 
-            # DEBUG: Check if DOM changes persisted
-            if (preg_match('/<title[^>]*>(.*?)<\/title>/is', $result_html, $matches)) {
-            }
-
             # Apply header replacements manually via string replacement
             if (!empty($replacement_data['header_replacements'])) {
 
@@ -4318,20 +4638,13 @@ Class Metasync_otto_html{
                     }
 
                     if ($type === 'title') {
-                        # Replace title tag if present; otherwise insert (e.g. when Yoast was blocked and no <title> was output)
+                        # Replace the head title, or insert after <head> when
+                        # the head has none (common when Yoast was blocked).
+                        # The old document-wide limit-1 regex overwrote an
+                        # inline SVG's accessibility <title> instead (WP-1086).
                         $new_value = htmlspecialchars($value, ENT_QUOTES, 'UTF-8');
                         $title_tag = '<title>' . $new_value . '</title>';
-                        $replaced = preg_replace_callback('/<title[^>]*>.*?<\/title>/is', function ($m) use ($title_tag) {
-                            return $title_tag;
-                        }, $result_html, 1);
-                        if ($replaced === $result_html && strpos($result_html, '<title') === false) {
-                            # No <title> in document (common when Yoast is blocked) — insert after <head>
-                            $result_html = preg_replace_callback('/(<head[^>]*>)/i', function ($m) use ($title_tag) {
-                                return $m[1] . "\n" . $title_tag;
-                            }, $result_html, 1);
-                        } else {
-                            $result_html = $replaced;
-                        }
+                        $result_html = $this->replace_title_in_head($result_html, $title_tag);
                     } elseif ($type === 'meta') {
                         $name = $item['name'] ?? '';
                         $property = $item['property'] ?? '';
@@ -4425,25 +4738,34 @@ Class Metasync_otto_html{
                 }
             }
 
-            # When Otto block has a title: ensure only ONE <title> (remove non-Otto, then keep first only)
+            # When Otto block has a title: ensure only ONE <title> inside <head>
+            # (remove non-Otto, then keep first only). Scoped to the head block:
+            # the old document-wide strip deleted inline SVG accessibility
+            # titles in the body too (WP-1086). Script, comment and SVG spans
+            # are masked so ghost or sprite titles survive the strip.
             if (!empty($replacement_data['header_html_insertion']) && stripos($replacement_data['header_html_insertion'], '<title') !== false) {
-                $result_html = preg_replace(
-                    '/<title(?![^>]*data-otto-pixel\s*=\s*["\']dynamic-seo["\'])[^>]*>.*?<\/title>\s*/is',
-                    '',
-                    $result_html
-                );
-                $first = true;
-                $result_html = preg_replace_callback(
-                    '/<title[^>]*>.*?<\/title>\s*/is',
-                    function ($m) use (&$first) {
-                        if ($first) {
-                            $first = false;
-                            return $m[0];
-                        }
-                        return '';
-                    },
-                    $result_html
-                );
+                list($head_block, $head_rest) = $this->split_at_head($result_html);
+                if ($head_block !== '') {
+                    list($head_block, $mask_placeholders) = $this->mask_untouchable_spans($head_block);
+                    $head_block = preg_replace(
+                        '/<title(?![^>]*data-otto-pixel\s*=\s*["\']dynamic-seo["\'])[^>]*>.*?<\/title>\s*/is',
+                        '',
+                        $head_block
+                    );
+                    $first = true;
+                    $head_block = preg_replace_callback(
+                        '/<title[^>]*>.*?<\/title>\s*/is',
+                        function ($m) use (&$first) {
+                            if ($first) {
+                                $first = false;
+                                return $m[0];
+                            }
+                            return '';
+                        },
+                        $head_block
+                    );
+                    $result_html = strtr($head_block, $mask_placeholders) . $head_rest;
+                }
             }
 
             # Apply body top HTML insertion — only if DOM insertion didn't already apply it
@@ -4510,10 +4832,6 @@ Class Metasync_otto_html{
                 }
             }
 
-            # DEBUG: Check what we're returning
-            if (preg_match('/<title[^>]*>(.*?)<\/title>/is', $result_html, $matches)) {
-            }
-
             # FINAL VERIFICATION: Count meta descriptions in returned HTML
             $final_meta_count = preg_match_all('/<meta[^>]+name=["\']description["\'][^>]*>/i', $result_html, $final_meta_matches);
             if ($final_meta_count > 0) {
@@ -4561,7 +4879,7 @@ Class Metasync_otto_html{
 
             # MEMORY OPTIMIZED: Free all large objects and arrays before returning
             # This ensures memory is released immediately, especially important for high-traffic sites
-            unset($final_meta_matches, $matches);
+            unset($final_meta_matches);
 
             # Explicitly free the SimpleHtmlDom node tree now that the
             # result has been serialized to a string. The bundled HtmlDocument has
@@ -4627,10 +4945,6 @@ Class Metasync_otto_html{
             # Keep <meta charset> within the first 1024 bytes so external CSS
             # (e.g. checkmark content:"✓") doesn't mojibake on cached responses.
             $result_html = $this->ensure_early_charset_meta($result_html);
-
-            # undo double-encoded numeric/hex character references produced by the
-            # bundled simplehtmldom serializer from attributes like data-x-icon-s="&#xf3c5".
-            $result_html = $this->repair_double_encoded_entities($result_html);
 
             return $result_html;
 

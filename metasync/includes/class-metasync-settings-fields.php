@@ -1857,6 +1857,15 @@ class Metasync_Settings_Fields {
             <?php
             foreach ($rows as $row) {
                 list($day_name, $day_time) = $row;
+                // Flag non-empty values the schema output will skip even
+                // after normalization. The value stays editable and is saved
+                // as-is unless corrected; rows that normalize cleanly stay
+                // unflagged.
+                $time_is_invalid = is_string($day_time) && trim($day_time) !== ''
+                    && class_exists('Metasync_Settings_Registration')
+                    && !Metasync_Settings_Registration::is_valid_opening_hours(
+                        Metasync_Settings_Registration::normalize_opening_hours($day_time)
+                    );
             ?>
                 <li>
                     <select name="<?php echo esc_attr(Metasync_Admin::option_key . '[localseo][days][]') ?>">
@@ -1866,8 +1875,17 @@ class Metasync_Settings_Fields {
                         }
                         ?>
                     </select>
-                    <input type="text" name="<?php echo esc_attr(Metasync_Admin::option_key . '[localseo][times][]') ?>" value="<?php echo esc_attr($day_time) ?>" placeholder="09:00-17:00">
+                    <input type="text" name="<?php echo esc_attr(Metasync_Admin::option_key . '[localseo][times][]') ?>" value="<?php echo esc_attr($day_time) ?>" placeholder="09:00-17:00"<?php echo $time_is_invalid ? ' aria-invalid="true" class="metasync-opening-hours-invalid" style="border-color:#d63638;"' : ''; ?>>
                     <button id="timeDelete">Delete</button>
+                    <?php if ($time_is_invalid) { ?>
+                        <span class="metasync-opening-hours-warning notice-warning" role="alert" style="color:#d63638;display:block;margin-top:4px;">
+                            <?php echo esc_html(sprintf(
+                                /* translators: %s: the stored opening-hours value */
+                                __('Warning: "%s" is not in the 24-hour HH:MM-HH:MM format (e.g. 09:00-17:00), so this row is not included in the schema markup.', 'metasync'),
+                                $day_time
+                            )); ?>
+                        </span>
+                    <?php } ?>
                 </li>
             <?php } ?>
             <?php if (empty($rows)) { ?>
@@ -1887,6 +1905,10 @@ class Metasync_Settings_Fields {
     <?php
 
         printf(' <input type="hidden" id="days_time_count" value="%s"/>', count($rows));
+        // Presence sentinel, outside the deletable #daysTime rows so it is always
+        // submitted: tells sanitize() this form manages the opening-hours rows,
+        // so a submission with zero rows clears the stored hours.
+        printf('<input type="hidden" name="%s" value="1"/>', esc_attr(Metasync_Admin::option_key . '[localseo][opening_hours_present]'));
         printf(' <input class="button-secondary" type="button" id="addNewTime" value="Add Time">');
         printf(' <br> <span class="description"> Select opening hours. You can add multiple sets if you have different opening or closing hours on some days or if you have a mid-day break. Times are specified using 24:00 time. </span>');
     }

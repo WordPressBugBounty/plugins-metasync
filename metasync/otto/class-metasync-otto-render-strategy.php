@@ -872,12 +872,7 @@ class Metasync_Otto_Render_Strategy {
             # Override the cache headers OTTO already sent so downstream caches (WP Engine,
             # Kinsta, Cloudflare, etc.) don't store and serve this broken response.
             if (empty($html) || strlen($html) < 100) {
-                if (!headers_sent()) {
-                    header('Cache-Control: no-store, no-cache, private');
-                    header_remove('Surrogate-Key');
-                    header_remove('Cache-Tag');
-                    header_remove('Edge-Cache-Tag');
-                }
+                self::block_http_cache('PHP_ERROR_EMPTY');
                 return $html;
             }
 
@@ -891,14 +886,14 @@ class Metasync_Otto_Render_Strategy {
                 return $html;
             }
 
-            # Skip if this looks like an error page (WordPress fatal error)
-            if (stripos($html, 'Fatal error') !== false || stripos($html, 'Parse error') !== false) {
-                if (!headers_sent()) {
-                    header('Cache-Control: no-store, no-cache, private');
-                    header_remove('Surrogate-Key');
-                    header_remove('Cache-Tag');
-                    header_remove('Edge-Cache-Tag');
-                }
+            # Skip if this is an actual PHP crash page (a real fatal or a 5xx). This
+            # must NOT be a substring test on "Fatal error"/"Parse error": article
+            # text, titles, comments and inline JS routinely quote those words, and
+            # the raw substring match de-optimized and made uncacheable every
+            # tutorial page that mentions them. Real crash signals are checked in
+            # is_php_error_output() instead.
+            if (self::is_php_error_output($html)) {
+                self::block_http_cache('PHP_ERROR');
                 return $html;
             }
 
@@ -1381,6 +1376,63 @@ class Metasync_Otto_Render_Strategy {
         }
 
         return stripos($html, '</body>') !== false && stripos($html, '</html>') !== false;
+    }
+
+    /**
+     * Does this output buffer hold a real PHP crash page rather than a normal
+     * document that merely quotes one?
+     *
+     * process_buffer() runs from the output-buffer callback at shutdown, so by
+     * the time it sees the HTML the request has either finished cleanly or died
+     * mid-render. Three independent signals tell those apart, in order:
+     *
+     * 1. error_get_last() reports a fatal-level error type (E_ERROR, E_PARSE,
+     *    E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR). A fatal halts the script
+     *    before the callback runs, so one on record here means this callback is
+     *    looking at a crash. Leftover non-fatal types (warnings, notices) from
+     *    earlier in the request are masked out and cannot trigger this.
+     * 2. The response status is 5xx. WordPress's fatal error handler and
+     *    wp_die() set 500 before the buffer flushes. In CLI contexts with no
+     *    response code set http_response_code() returns false, which casts to
+     *    0 and never matches.
+     * 3. Last resort for configurations with display_errors on and no usable
+     *    signal above: PHP's own error message format AND a truncated document
+     *    (http_output_is_complete() false — a real fatal stops output before
+     *    </body></html>). A complete post that quotes a full error line fails
+     *    the truncation half and stays optimizable; truncation alone without
+     *    the PHP error signature does not match either.
+     *
+     * @param string $html The captured output buffer.
+     * @return bool True when this looks like a real PHP error page.
+     */
+    public static function is_php_error_output($html) {
+        $fatal_types = E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR;
+        $last_error  = error_get_last();
+        if (is_array($last_error) && (((int) $last_error['type']) & $fatal_types) !== 0) {
+            return true;
+        }
+
+        if ((int) http_response_code() >= 500) {
+            return true;
+        }
+
+        if (self::http_output_is_complete($html)) {
+            return false;
+        }
+
+        # PHP's own display format, html and plain variants alike: a
+        # "Fatal error"/"Parse error" heading (optionally <b>-wrapped or
+        # prefixed with "PHP") that ends in an "on line N" location. The bridge
+        # to "on line" is generous (64KB — PCRE's maximum quantifier — and
+        # &nbsp;-tolerant around "line") because an uncaught exception's only
+        # "on line N" sits AFTER the full stack trace, and WordPress traces
+        # routinely run past 4KB. The bound stays so per-anchor backtracking is
+        # finite; the truncation gate above keeps this scan off every healthy
+        # page.
+        return preg_match(
+            '~(?:<b>)?(?:PHP\s+)?(?:Fatal|Parse)\s+error(?:</b>)?:(?:&nbsp;|\s)*.{0,65535}?on\s+line(?:&nbsp;|\s)+(?:<b>)?\d+~is',
+            (string) $html
+        ) === 1;
     }
 
     /**

@@ -66,6 +66,14 @@ abstract class MCP_Tool_Base {
     /**
      * Validate parameters against schema
      *
+     * Supports top-level 'required', top-level 'anyOf' (each branch may list
+     * 'required' fields; at least one branch must be satisfied; a malformed
+     * branch is unsatisfiable, never vacuously true), per-property 'type',
+     * 'enum', integer 'minimum'/'maximum' and string 'minLength' (measured
+     * after trimming whitespace, applied whenever the value is a string).
+     * anyOf/oneOf nested inside 'properties' or 'items' is intentionally not
+     * interpreted.
+     *
      * @param array $params Parameters to validate
      * @return bool
      * @throws InvalidArgumentException If validation fails
@@ -82,6 +90,43 @@ abstract class MCP_Tool_Base {
             }
         }
 
+        // Check top-level anyOf: at least one branch's required fields must all be present
+        if (!empty($schema['anyOf']) && is_array($schema['anyOf'])) {
+            $any_satisfied = false;
+            $any_fields = [];
+
+            foreach ($schema['anyOf'] as $branch) {
+                // A malformed branch (not an array, or without a non-empty
+                // array 'required' list) is unsatisfiable, never vacuously
+                // true: schemas are developer-authored, so a typo must fail
+                // closed here instead of silently disabling the requirement.
+                if (!is_array($branch) || !isset($branch['required']) || !is_array($branch['required']) || $branch['required'] === []) {
+                    continue;
+                }
+                $branch_required = $branch['required'];
+
+                $branch_ok = true;
+                foreach ($branch_required as $branch_field) {
+                    $any_fields[] = $branch_field;
+                    if (!isset($params[$branch_field])) {
+                        $branch_ok = false;
+                    }
+                }
+
+                if ($branch_ok) {
+                    $any_satisfied = true;
+                }
+            }
+
+            if (!$any_satisfied) {
+                $fields = implode(', ', array_values(array_unique($any_fields)));
+                $message = ($fields !== '')
+                    ? "Missing required parameter: at least one of [{$fields}] must be provided"
+                    : 'Invalid tool schema: anyOf declares no usable required branch';
+                throw new InvalidArgumentException($message); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- JSON-RPC error payload, JSON-encoded on output, never rendered as HTML; escaping here would corrupt message bytes
+            }
+        }
+
         // Validate types
         if (isset($schema['properties'])) {
             foreach ($schema['properties'] as $field => $field_schema) {
@@ -94,6 +139,13 @@ abstract class MCP_Tool_Base {
 
                 if ($expected_type && !$this->validate_type($value, $expected_type)) {
                     throw new InvalidArgumentException("Invalid type for parameter '{$field}': expected {$expected_type}"); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- JSON-RPC error payload, JSON-encoded on output, never rendered as HTML; escaping here would corrupt message bytes
+                }
+
+                // Validate minLength whenever the value is a string, even if
+                // the property declares no exact 'string' type, so the server
+                // never advertises a constraint it silently does not enforce.
+                if (is_string($value) && isset($field_schema['minLength']) && strlen(trim($value)) < $field_schema['minLength']) {
+                    throw new InvalidArgumentException("Parameter '{$field}' must be at least {$field_schema['minLength']} character(s)"); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- JSON-RPC error payload, JSON-encoded on output, never rendered as HTML; escaping here would corrupt message bytes
                 }
 
                 // Validate enum

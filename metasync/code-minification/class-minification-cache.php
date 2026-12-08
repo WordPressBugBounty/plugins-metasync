@@ -24,7 +24,7 @@ class Metasync_Minification_Cache {
      * inputs change and existing cached copies must be invalidated.
      */
     const JS_ALGO_TAG  = 'j2';
-    const CSS_ALGO_TAG = 'c2';
+    const CSS_ALGO_TAG = 'c3';
 
     /**
      * Get the base cache directory path.

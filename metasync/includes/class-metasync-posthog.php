@@ -24,6 +24,7 @@ class Metasync_PostHog {
     private const VERSION_OPTION = 'metasync_analytics_version';
     private const DEFAULT_HOST = 'https://posthog.internal.searchatlas.com';
     private const BATCH_PATH = '/batch/';
+    private const CAPTURE_PATH = '/capture/';
     private const GROUP_TYPE = 'site';
     private const GROUP_IDENTIFIED_OPTION = 'metasync_ph_group_identified';
     private const ROLLUP_PREFIX = 'metasync_ph_rollup_';
@@ -794,6 +795,167 @@ class Metasync_PostHog {
             'properties' => $this->build_properties($properties),
             'distinct_id' => $this->get_distinct_id(),
         );
+    }
+
+    /**
+     * Count UTF-8 characters with a safe fallback for hosts without mbstring.
+     *
+     * @param string $value Text.
+     * @return int
+     */
+    private function issue_text_length($value) {
+        if (function_exists('mb_strlen')) {
+            return mb_strlen($value, 'UTF-8');
+        }
+        $chars = preg_split('//u', (string) $value, -1, PREG_SPLIT_NO_EMPTY);
+        return is_array($chars) ? count($chars) : strlen((string) $value);
+    }
+
+    /**
+     * Truncate UTF-8 text without splitting a code point.
+     *
+     * @param string $value Text.
+     * @param int    $max_chars Maximum characters.
+     * @return string
+     */
+    private function issue_text_substr($value, $max_chars) {
+        if (function_exists('mb_substr')) {
+            return mb_substr($value, 0, $max_chars, 'UTF-8');
+        }
+        $chars = preg_split('//u', (string) $value, -1, PREG_SPLIT_NO_EMPTY);
+        return is_array($chars) ? implode('', array_slice($chars, 0, $max_chars)) : substr((string) $value, 0, $max_chars);
+    }
+
+    /**
+     * Redact common secrets and direct identifiers before a report copy leaves
+     * the site. Sentry receives the original report; PostHog only needs enough
+     * text for triage and alert context.
+     *
+     * @param mixed    $value     Report text.
+     * @param int      $max_chars Maximum UTF-8 character count.
+     * @param bool|null $truncated Set true when redacted text exceeds the cap.
+     * @param bool|null $redaction_failed Set true when pattern processing fails.
+     * @return string
+     */
+    private function redact_issue_text($value, $max_chars, &$truncated = null, &$redaction_failed = null) {
+        $value = is_string($value) ? sanitize_textarea_field($value) : '';
+        $patterns = array(
+            '/\b[\p{L}\p{N}._%+\-]+@[\p{L}\p{N}.\-]+\.[\p{L}]{2,}\b/iu' => '[redacted-email]',
+            '/\b(?:https?:\/\/|www\.)[^\s<]+/i' => '[redacted-url]',
+            '/\b(?:bearer|token|api[_ -]?key|secret|password)\s*[:=]\s*[^\s,;]+/i' => '[redacted-secret]',
+            '/\b[0-9a-f]{32,}\b/i' => '[redacted-token]',
+        );
+        $redacted = preg_replace(array_keys($patterns), array_values($patterns), $value);
+        if (!is_string($redacted)) {
+            if ($redaction_failed !== null) {
+                $redaction_failed = true;
+            }
+            $redacted = '[redaction-unavailable]';
+        }
+        if ($truncated !== null) {
+            $truncated = $this->issue_text_length($redacted) > $max_chars;
+        }
+        return $this->issue_text_substr($redacted, $max_chars);
+    }
+
+    /**
+     * Send one explicit client issue report.
+     *
+     * Reports are deliberate support submissions, not product telemetry. They
+     * therefore bypass the analytics consent toggle, but still respect the
+     * global telemetry disable switch and require a configured PostHog key.
+     * Only this fixed, bounded allowlist may be sent; do not route report data
+     * through feature(), whose sanitizer intentionally rejects free text.
+     *
+     * @param array $report Report fields from the validated admin handler.
+     * @return bool Whether the report was handed to the transport.
+     */
+    public function track_issue_report(array $report) {
+        $telemetry_disabled = function_exists('metasync_telemetry_is_disabled')
+            && metasync_telemetry_is_disabled();
+        if ($telemetry_disabled || !$this->is_configured()) {
+            return false;
+        }
+
+        $type = isset($report['report_type']) ? sanitize_key($report['report_type']) : 'bug';
+        if (!in_array($type, array('bug', 'question', 'feature'), true)) {
+            $type = 'bug';
+        }
+        $severity = isset($report['severity']) ? sanitize_key($report['severity']) : 'warning';
+        if (!in_array($severity, array('info', 'warning', 'error', 'fatal'), true)) {
+            $severity = 'warning';
+        }
+
+        $message_source = isset($report['message']) && is_string($report['message']) ? $report['message'] : '';
+        $message_truncated = false;
+        $redaction_failed = false;
+        $unused_truncated = false;
+        $message = $this->redact_issue_text($message_source, 1000, $message_truncated, $redaction_failed);
+        $feature_title = $this->redact_issue_text($report['feature_title'] ?? '', 160, $unused_truncated, $redaction_failed);
+        $feature_problem = $this->redact_issue_text($report['feature_problem'] ?? '', 1000, $unused_truncated, $redaction_failed);
+        $feature_solution = $this->redact_issue_text($report['feature_solution'] ?? '', 1000, $unused_truncated, $redaction_failed);
+        $has_feature_data = $feature_title !== '' || $feature_problem !== '' || $feature_solution !== '';
+        if ($message === '' && !$has_feature_data) {
+            return false;
+        }
+
+        $sentry_status = isset($report['sentry_delivery_status'])
+            ? sanitize_key($report['sentry_delivery_status']) : 'unknown';
+        if (!in_array($sentry_status, array('delivered', 'failed', 'skipped'), true)) {
+            $sentry_status = 'unknown';
+        }
+        $sentry_reason = isset($report['sentry_failure_reason'])
+            ? sanitize_key($report['sentry_failure_reason']) : '';
+        if (strlen($sentry_reason) > 40) {
+            $sentry_reason = substr($sentry_reason, 0, 40);
+        }
+
+        $properties = array(
+            'plugin_version' => defined('METASYNC_VERSION') ? METASYNC_VERSION : 'unknown',
+            'wp_version' => isset($GLOBALS['wp_version']) ? (string) $GLOBALS['wp_version'] : '',
+            'php_version' => PHP_VERSION,
+            'is_multisite' => is_multisite(),
+            'user_role' => $this->get_user_role(),
+            'report_type' => $type,
+            'severity' => $severity,
+            'notification_priority' => in_array($severity, array('error', 'fatal'), true) ? 'high' : 'normal',
+            'report_message' => $message,
+            'report_message_truncated' => $message_truncated,
+            'report_redaction_failed' => $redaction_failed,
+            'feature_title' => $feature_title,
+            'feature_problem' => $feature_problem,
+            'feature_solution' => $feature_solution,
+            'sentry_delivery_status' => $sentry_status,
+            'sentry_failure_reason' => $sentry_reason,
+            'is_whitelabel' => !empty($report['is_whitelabel']),
+            'has_whitelabel_brand' => !empty($report['whitelabel_brand_name']),
+        );
+        // Do not expose the reversible site group to sites that did not opt in
+        // to general analytics. The report still has a pseudonymous distinct_id.
+        if ($this->is_opted_in()) {
+            $properties['$groups'] = array(self::GROUP_TYPE => $this->get_site_group_key());
+        }
+
+        // COST-IMPACT: one internal PostHog call per explicit report submission.
+        //   volume: <=10 reports/user/hour; no per-site fan-out or retry loop.
+        //   scope: explicit admin report only; global telemetry disable is respected.
+        //   off: METASYNC_DISABLE_TELEMETRY or disable_telemetry option.
+        //   meter: PostHog event `metasync_client_issue_report`; delivery is best effort.
+        wp_remote_post($this->get_host() . self::CAPTURE_PATH, array(
+            'body' => wp_json_encode(array(
+                'api_key' => $this->get_api_key(),
+                'event' => 'metasync_client_issue_report',
+                'properties' => $properties,
+                'distinct_id' => $this->get_distinct_id(),
+                'timestamp' => gmdate('c'),
+            )),
+            'headers' => array('Content-Type' => 'application/json'),
+            'timeout' => 2,
+            'blocking' => true,
+            'data_format' => 'body',
+        ));
+
+        return true;
     }
 
     /**

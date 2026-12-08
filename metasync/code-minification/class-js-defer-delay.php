@@ -32,6 +32,9 @@ class Metasync_JS_Defer_Delay {
     /** @var bool Whether JS delay is active for this request. */
     private $has_delayed_scripts = false;
 
+    /** @var array|null Handles eligible for the delay placeholder this print batch. */
+    private $delay_eligible = null;
+
     /** @var array Handles never to defer/delay (core + OTTO). */
     private static $system_excluded = [
         'jquery',
@@ -65,20 +68,99 @@ class Metasync_JS_Defer_Delay {
             array_map('trim', explode(',', $settings['js_delay_patterns'] ?? ''))
         );
 
-        if (!is_admin()) {
-            // Priority 20: after OTTO defer at priority 10
+        // Login/register pages keep blocking order for parity with the JS
+        // minifier: their inline chains (password strength, profile) assume
+        // parse-time globals.
+        if (!is_admin() && !$this->is_login_page()) {
+            // Assign loading strategies before each print batch. Core fires
+            // the wp_print_scripts action exactly once (guarded by
+            // did_action, at head print), and the footer batch prints
+            // through do_footer_items() WITHOUT firing it again - so the
+            // wp_print_footer_scripts action (priority 5, before the
+            // default-10 printer) carries the footer pass, including
+            // handles enqueued during page rendering.
+            add_action('wp_print_scripts', [$this, 'assign_loading_strategies']);
+            add_action('wp_print_footer_scripts', [$this, 'assign_loading_strategies'], 5);
+            // Priority 20: after OTTO defer at priority 10.
             add_filter('script_loader_tag', [$this, 'process_script_tag'], 20, 3);
             add_action('wp_footer', [$this, 'maybe_output_loader'], 999);
         }
     }
 
     /**
-     * Process each script tag for defer or delay.
+     * Action: assign loading strategies for the batch about to print.
+     *
+     * Defer is requested through the core script-strategy API (available
+     * since the plugin's minimum WordPress version) instead of rewriting
+     * markup. Core renders the attribute itself and its eligibility logic
+     * keeps every ordering hazard safe that naive tag rewriting broke:
+     * a handle with an inline after script stays blocking (its inline code
+     * keeps running against the loaded library), and a handle with blocking
+     * dependents is demoted to blocking so no dependent can execute before
+     * its dependency.
+     *
+     * The same pass builds the delay-eligible set: a handle may only become
+     * a metasync/delayed placeholder when it has no inline after script and
+     * every enqueued dependent is delayed too.
+     */
+    public function assign_loading_strategies(): void {
+        $wp_scripts = $this->wp_scripts();
+        if ($wp_scripts === null) {
+            // Without a scripts object nothing can be vetted; an empty set
+            // also stops the lazy fallback from re-running per tag.
+            $this->delay_eligible = [];
+            return;
+        }
+
+        // The queue at this moment plus every registered dependency of it:
+        // exactly the handles that may print in this batch.
+        $candidates = $this->collect_printable_handles($wp_scripts);
+
+        $this->delay_eligible = $this->build_delay_eligible_set($wp_scripts, $candidates);
+
+        if (empty($this->settings['enable_js_defer'])) {
+            return;
+        }
+
+        foreach ($candidates as $handle) {
+            // A handle that will become a delay placeholder must not also
+            // be stamped with a core strategy: our own stamp would look
+            // like a pre-existing strategy to the next batch's delay vetting
+            // and silently un-delay the handle.
+            if (isset($this->delay_eligible[$handle])) {
+                continue;
+            }
+            if ($this->is_excluded($handle)) {
+                continue;
+            }
+            // Aliases and inline-only handles print no external tag.
+            if (empty($wp_scripts->registered[$handle]->src)) {
+                continue;
+            }
+            // Never override a strategy the theme or another plugin set,
+            // whatever spelling it carries.
+            if ((string) $wp_scripts->get_data($handle, 'strategy') !== '') {
+                continue;
+            }
+            // An inline after script runs at parse time; deferring the
+            // library would break it, and core would only demote the
+            // request again - so do not even ask. (Core's own eligibility
+            // still guards every case we cannot see here, like blocking
+            // dependents of a handle.)
+            if (!empty($wp_scripts->get_data($handle, 'after'))) {
+                continue;
+            }
+            $wp_scripts->add_data($handle, 'strategy', 'defer');
+        }
+    }
+
+    /**
+     * Process each script tag for delay.
      *
      * @param string $tag    The script tag.
      * @param string $handle The script handle.
      * @param string $src    The script source URL.
-     * @return string Modified script tag.
+     * @return string Modified or original script tag.
      */
     public function process_script_tag(string $tag, string $handle, string $src): string {
         // Never modify excluded handles
@@ -86,29 +168,17 @@ class Metasync_JS_Defer_Delay {
             return $tag;
         }
 
-        // Check if this script should be delayed
-        if ($this->should_delay($handle, $src)) {
-            return $this->delay_script($tag, $src);
+        // Only handles vetted by assign_loading_strategies() may be delayed.
+        // If a printing path bypassed the wp_print_scripts action, build the
+        // set now rather than delaying blindly.
+        if ($this->delay_eligible === null) {
+            $this->assign_loading_strategies();
         }
-
-        // Otherwise, defer if enabled
-        if (!empty($this->settings['enable_js_defer'])) {
-            return $this->defer_script($tag);
-        }
-
-        return $tag;
-    }
-
-    /**
-     * Add defer attribute to a script tag.
-     */
-    private function defer_script(string $tag): string {
-        // Don't add if already has defer or async
-        if (strpos($tag, 'defer') !== false || strpos($tag, 'async') !== false) {
+        if (!isset($this->delay_eligible[$handle])) {
             return $tag;
         }
 
-        return str_replace(' src=', ' defer src=', $tag);
+        return $this->delay_script($tag, $src);
     }
 
     /**
@@ -315,6 +385,146 @@ class Metasync_JS_Defer_Delay {
      */
     private function is_excluded(string $handle): bool {
         return in_array($handle, $this->defer_excluded_handles, true);
+    }
+
+    /**
+     * Check if current request is the login page.
+     */
+    private function is_login_page(): bool {
+        return in_array($GLOBALS['pagenow'] ?? '', ['wp-login.php', 'wp-register.php'], true);
+    }
+
+    /**
+     * The global WP_Scripts instance, or null when unavailable.
+     *
+     * @return object|null
+     */
+    private function wp_scripts() {
+        if (!function_exists('wp_scripts')) {
+            return null;
+        }
+        $wp_scripts = wp_scripts();
+        return is_object($wp_scripts) ? $wp_scripts : null;
+    }
+
+    /**
+     * Handles that may print in this batch: the current queue plus every
+     * registered dependency reachable from it.
+     *
+     * Handle spellings carry a legacy ?args suffix in some registrations
+     * (the handle?ver=1 feature); core's dependency walk strips it, so the
+     * edges resolve there and must resolve here too. Non-string dep
+     * entries (corrupted registrations) are ignored rather than fataling.
+     *
+     * @param object $wp_scripts
+     * @return string[]
+     */
+    private function collect_printable_handles($wp_scripts): array {
+        $seen = [];
+        $stack = is_array($wp_scripts->queue) ? $wp_scripts->queue : [];
+        while ($stack !== []) {
+            $raw = array_pop($stack);
+            if (!is_string($raw)) {
+                continue;
+            }
+            $handle = explode('?', $raw, 2)[0];
+            if ($handle === '' || isset($seen[$handle])) {
+                continue;
+            }
+            $seen[$handle] = true;
+            if (isset($wp_scripts->registered[$handle]->deps) && is_array($wp_scripts->registered[$handle]->deps)) {
+                foreach ($wp_scripts->registered[$handle]->deps as $dep) {
+                    if (is_string($dep) && $dep !== '' && !isset($seen[$dep])) {
+                        $stack[] = $dep;
+                    }
+                }
+            }
+        }
+        return array_keys($seen);
+    }
+
+    /**
+     * Handles that may safely become metasync/delayed placeholders.
+     *
+     * A handle qualifies when it would delay (explicit handle or URL
+     * pattern), carries no inline after script (the placeholder loader
+     * cannot run inline code after the library), and every enqueued
+     * dependent is delayed as well: a delayed library behind a blocking
+     * dependent would execute after that dependent already ran. The
+     * dependent rule is applied to a fixed point, because dropping a
+     * dependent keeps that dependent blocking and can disqualify its own
+     * dependencies.
+     *
+     * Known limitation, shared with core's own strategy feature: a handle
+     * enqueued in a LATER print batch (for example a wp_footer-time
+     * enqueue) cannot be seen when this batch is vetted, so a late
+     * blocking dependent of an already-placeholder-ized library keeps
+     * core's ordering semantics rather than ours.
+     *
+     * @param object   $wp_scripts
+     * @param string[] $candidates Printable handles for this batch.
+     * @return array<string, true>
+     */
+    private function build_delay_eligible_set($wp_scripts, array $candidates): array {
+        $eligible = [];
+        foreach ($candidates as $handle) {
+            if (empty($wp_scripts->registered[$handle]->src)) {
+                continue;
+            }
+            if ($this->is_excluded($handle)) {
+                continue;
+            }
+            // Respect scripts with an explicit core loading strategy.
+            if ((string) $wp_scripts->get_data($handle, 'strategy') !== '') {
+                continue;
+            }
+            // Inline after code runs at parse time against a library that
+            // would only load on interaction: never delay these. Core
+            // stores the position data as an array of strings, so this
+            // must be an emptiness check, never a string cast (casting an
+            // array warns and would silently change the guard's meaning).
+            if (!empty($wp_scripts->get_data($handle, 'after'))) {
+                continue;
+            }
+            if (!$this->should_delay($handle, (string) $wp_scripts->registered[$handle]->src)) {
+                continue;
+            }
+            $eligible[$handle] = true;
+        }
+
+        // Reverse dependency map over this batch (same ?args stripping and
+        // non-string tolerance as the forward walk).
+        $candidate_set = array_fill_keys($candidates, true);
+        $dependents_of = [];
+        foreach ($candidates as $handle) {
+            if (isset($wp_scripts->registered[$handle]->deps) && is_array($wp_scripts->registered[$handle]->deps)) {
+                foreach ($wp_scripts->registered[$handle]->deps as $dep) {
+                    if (is_string($dep) && $dep !== '') {
+                        $dependents_of[$dep][] = $handle;
+                    }
+                }
+            }
+        }
+
+        // Drop any delayed handle with a dependent that stays blocking, and
+        // keep dropping until the set is stable.
+        do {
+            $changed = false;
+            foreach (array_keys($eligible) as $handle) {
+                if (!isset($dependents_of[$handle])) {
+                    continue;
+                }
+                foreach ($dependents_of[$handle] as $dependent) {
+                    if (isset($candidate_set[$dependent]) && !isset($eligible[$dependent])) {
+                        unset($eligible[$handle]);
+                        $changed = true;
+                        break;
+                    }
+                }
+            }
+        } while ($changed);
+
+        return $eligible;
     }
 
     /**

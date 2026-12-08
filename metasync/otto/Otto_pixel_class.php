@@ -38,31 +38,35 @@ Class Metasync_otto_pixel{
     }
 
     # get the current route
-    function get_route(){
+    function get_route() {
 
-         # check if we're in an HTTP context
-        if(empty($_SERVER['HTTP_HOST']) || empty($_SERVER['REQUEST_URI'])){
-            # not in HTTP context (CLI, cron, etc.), return false
+        # The route must be the CANONICAL URL of the requested path, never a
+        # verbatim echo of the Host header and request path: raw values let
+        # one page mint a fresh cache key per Host port (site.test:1, :2, ...)
+        # or per duplicate-slash variant (//about/), and every variant was a
+        # cache miss that spent one of the site's 10/minute OTTO API calls.
+        # The canonical construction (home_url() origin, port-stripped host,
+        # collapsed path, multi-domain filter) lives in one shared helper so
+        # the render path, the SEO conflict handler and the webhook/clear
+        # paths can never drift apart. Also returns false outside an HTTP
+        # context (CLI, cron), preserving the previous CLI guard.
+        #
+        # method_exists guard: during a plugin update an opcache can hold the
+        # OLD transient-cache class while this new file runs — fall back to
+        # the pre-fix inline route for that window instead of fataling the
+        # frontend (the same guard pattern used further down this file).
+        # @phpstan-ignore-next-line function.alreadyNarrowedType
+        if (method_exists('Metasync_Otto_Transient_Cache', 'current_request_url')) {
+            return Metasync_Otto_Transient_Cache::current_request_url();
+        }
+
+        if (empty($_SERVER['HTTP_HOST']) || empty($_SERVER['REQUEST_URI'])) {
             return false;
         }
 
-        # get req scheme
-        $scheme = ( is_ssl() ? 'https' : 'http' );
-
-        # get req host
-        $host = $_SERVER['HTTP_HOST'];
-
-        # get the uri — strip query string before building the route.
-        # OTTO suggestions are canonical-URL-based; query parameters (Kinsta cache-bypass
-        # tokens, UTM params, tracking params, etc.) never produce different OTTO content.
-        # Stripping them ensures that:
-        #  - The transient populated via a Kinsta BYPASS request (always has ?params) is
-        #    shared with the clean-URL MISS request (no params).
-        #  - The OTTO API is called with the canonical URL, not a noisy variant.
-        $request_uri = strtok($_SERVER['REQUEST_URI'], '?') ?: $_SERVER['REQUEST_URI'];
-
-        # return the formatted url
-        return $scheme . '://' . $host . $request_uri;
+        return (is_ssl() ? 'https' : 'http') . '://'
+            . strtolower((string) preg_replace('/:\d+$/', '', (string) wp_unslash($_SERVER['HTTP_HOST'])))
+            . preg_replace('#/{2,}#', '/', strtok(wp_unslash($_SERVER['REQUEST_URI']), '?') ?: '/');
     }
 
     # get the html for a route 
@@ -136,6 +140,14 @@ Class Metasync_otto_pixel{
 
         # get the route
         $route = $this->get_route();
+
+        # Fail-closed route (unparseable home_url(), CLI context): no
+        # canonical URL exists, so there is nothing to key, fetch or render.
+        # Returning here keeps a boolean out of the md5() below (implicit
+        # bool->string conversion) and out of get_suggestions().
+        if (!is_string($route) || $route === '') {
+            return;
+        }
 
         # get the current page from globas
         # this is to help us exclude the login page

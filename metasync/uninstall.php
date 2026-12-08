@@ -86,7 +86,12 @@ function metasync_uninstall_cleanup() {
 		'metasync_ph_flush_rollups',
 	);
 	foreach ( $cron_hooks as $cron_hook ) {
-		wp_clear_scheduled_hook( $cron_hook );
+		// wp_unschedule_hook, not wp_clear_scheduled_hook: several of these
+		// hooks are scheduled WITH args (one IndexNow event per saved URL,
+		// per-URL otto crawl/batch jobs), and wp_clear_scheduled_hook with
+		// default empty args matches none of those events, silently keeping
+		// them in the cron option after uninstall.
+		wp_unschedule_hook( $cron_hook );
 	}
 
 	// Custom tables.

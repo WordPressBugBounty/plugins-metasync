@@ -1116,9 +1116,13 @@ class Metasync_SEO_Conflict_Handler {
      * Check whether the OTTO transient cache has live suggestions for the
      * current request URL.
      *
-     * Passive get_transient() lookup only — no OTTO API call. Mirrors the
-     * cache-key format used by Metasync_Otto_Transient_Cache and the URL
-     * construction from Otto_pixel_class::get_route().
+     * Passive get_transient() lookup only — no OTTO API call. The URL and
+     * key are derived through the SAME shared helpers the render path uses
+     * (Metasync_Otto_Transient_Cache::current_request_url() +
+     * normalize_cache_url(), fed by Otto_pixel_class::get_route()), so this
+     * lookup can never diverge from the key the suggestions were actually
+     * stored under — a port, host-case or duplicate-slash request variant
+     * resolves to the one canonical entry.
      *
      * @return bool
      */
@@ -1137,12 +1141,33 @@ class Metasync_SEO_Conflict_Handler {
             return false;
         }
 
-        $scheme      = is_ssl() ? 'https' : 'http';
-        $host        = $_SERVER['HTTP_HOST'];
-        $request_uri = strtok($_SERVER['REQUEST_URI'], '?') ?: $_SERVER['REQUEST_URI'];
-        $url         = $scheme . '://' . $host . $request_uri;
+        // The shared helpers live in the OTTO transient-cache class. Load it
+        // directly (require_once is idempotent when the autoloader already
+        // mapped it) so this lookup stays canonical even on a boot where the
+        // autoloader has not reached the otto/ directory yet.
+        if (!class_exists('Metasync_Otto_Transient_Cache')) {
+            require_once dirname(__DIR__) . '/otto/class-metasync-otto-transient-cache.php';
+        }
 
-        $hash    = md5(rtrim(strtolower($url), '/'));
+        // Update-window guard: during an opcache-fresh plugin update this
+        // file can be new while the cached class file is still the previous
+        // release. Both helper methods this lookup uses landed in the same
+        // release, so one existence check covers the pair — skip the lookup
+        // (same as OTTO being off) instead of fataling the front end.
+        # @phpstan-ignore-next-line function.alreadyNarrowedType
+        if (!method_exists('Metasync_Otto_Transient_Cache', 'current_request_url')) {
+            $this->live_suggestions_cache = false;
+            return false;
+        }
+
+        $url = Metasync_Otto_Transient_Cache::current_request_url();
+        if ($url === false) {
+            $this->live_suggestions_cache = false;
+            return false;
+        }
+        $normalized = Metasync_Otto_Transient_Cache::normalize_cache_url($url);
+
+        $hash    = md5($normalized);
         $site_id = is_multisite() ? get_current_blog_id() : 0;
         $cached  = get_transient('otto_suggestions_' . $site_id . '_' . $hash);
 
@@ -2346,16 +2371,29 @@ class Metasync_SEO_Conflict_Handler {
             return false;
         }
 
-        $post_id = $this->get_current_object_id();
-        if (!$post_id) {
-            return false;
-        }
-
         if ($this->has_active_seo_plugin() && !$this->otto_has_live_suggestions()) {
             return false;
         }
 
-        return !empty(get_post_meta($post_id, '_metasync_otto_structured_data', true));
+        // OTTO persists archive schema in TERM meta and singular schema in post
+        // meta, so the object type decides which store to read. On a taxonomy
+        // archive get_current_object_id() answers with the term's id, and a
+        // post-meta read with it would both miss the term's own OTTO schema
+        // (duplicate schema on the archive) and adopt whatever post happens to
+        // share that number (third-party graph wrongly removed). Same gate the
+        // other post-meta readers in this class use via current_object_is_post().
+        $term = $this->get_current_term();
+        if ($term) {
+            $structured = get_term_meta($term->term_id, '_metasync_otto_structured_data', true);
+        } else {
+            $post_id = $this->get_current_object_id();
+            if (!$post_id) {
+                return false;
+            }
+            $structured = get_post_meta($post_id, '_metasync_otto_structured_data', true);
+        }
+
+        return !empty($structured);
     }
 
     /**

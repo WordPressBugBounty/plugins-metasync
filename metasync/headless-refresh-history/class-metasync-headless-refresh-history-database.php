@@ -238,4 +238,35 @@ class Metasync_Headless_Refresh_History
             return false;
         }
     }
+
+    /**
+     * The display reason for one refresh outcome.
+     *
+     * The single mapping, shared by every transport that records rows: the
+     * GraphQL delivery used to own it alone, and a second caller (the REST
+     * trigger) would have meant a second copy that could drift.
+     *
+     * @param string $outcome One of the job's OUTCOME_* constants, or one of
+     *                        the transport-level pseudo-outcomes.
+     * @return string
+     */
+    public static function reason_for($outcome)
+    {
+        $reason_map = array(
+            'fresh' => 'timestamp_fresh',
+            'refreshed' => 'live_success',
+            'unchanged' => 'live_unchanged',
+            'empty' => 'empty_response',
+            'no_url' => 'no_frontend_url',
+            'locked' => 'refresh_locked',
+            'rate_limited' => 'rate_limited',
+            'breaker_open' => 'breaker_open',
+            'failed' => 'transport_failed',
+            'disabled' => 'refresh_disabled',
+            'request_too_large' => 'request_too_large',
+            'budget_exhausted' => 'budget_exhausted',
+        );
+
+        return $reason_map[$outcome] ?? 'refresh_outcome';
+    }
 }

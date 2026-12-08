@@ -607,7 +607,7 @@ class Metasync_Connect_Manager
      *                     throttled, bad request, or transport failure — the push
      *                     callback remains a fallback in every null case).
      */
-    private function poll_pull_based_connect_result($nonce_token)
+    private function poll_pull_based_connect_result($nonce_token, $timeout = 4)
     {
         // Server rejects tokens over 512 chars with a 400; don't waste the request.
         if (empty($nonce_token) || strlen($nonce_token) > 512) {
@@ -627,11 +627,14 @@ class Metasync_Connect_Manager
         $domain = str_replace('://www.', '://', get_site_url());
         $url = rtrim($base, '/') . '/api/wp-plugin-connect-result/?url=' . rawurlencode($domain);
 
-        // Timeout kept below the JS poll cadence (5s) so a slow/unreachable CA
-        // can't cause overlapping admin-ajax requests to stack up and pin PHP
-        // workers for the whole connect window.
+        // Timeout kept below the JS poll cadence (5s) by default so a
+        // slow/unreachable CA can't cause overlapping admin-ajax requests to
+        // stack up and pin PHP workers for the whole connect window. The
+        // gateway redeem overrides it upward: that call is single-shot (the
+        // staged row burns on claim), so a slow CA answer must not burn the
+        // token for nothing.
         $response = wp_remote_get($url, array(
-            'timeout' => 4,
+            'timeout' => max(1, (int) $timeout),
             'headers' => array(
                 'X-Plugin-Token' => $nonce_token,
                 'Accept' => 'application/json',
@@ -662,6 +665,39 @@ class Metasync_Connect_Manager
         }
 
         return null;
+    }
+
+    /**
+     * Redeem a gateway-issued one-time connect token against the CA pull endpoint.
+     *
+     * The OTTO one-click installer (Connector Gateway path) holds the customer's
+     * Application Password but no SSO nonce, because no human opens wp-admin. It
+     * mints a short-lived single-use token on the CA side and POSTs it to the
+     * plugin's gateway-connect route; this method exchanges that token for the
+     * staged connect payload using the exact same outbound request the SSO pull
+     * fallback makes (same endpoint, same X-Plugin-Token header, same site-url
+     * key), so the redeem inherits the WAF-proof outbound direction and the
+     * (hostname, sha256(token)) lookup contract.
+     *
+     * Single redemption: the caller (REST route) treats any non-ready answer as
+     * terminal and falls back to the manual connect flow. The CA side burns the
+     * staged row on first claim, so a retry after this point would read "pending".
+     *
+     * @param string $token Gateway-minted one-time connect token.
+     * @return array|null ['status' => 'ready'|'error', 'connect' => array] when
+     *                    the server answered with an actionable result; null for
+     *                    a malformed/oversized token, transport failure, throttle,
+     *                    or a still-pending/expired stage row.
+     */
+    public function redeem_gateway_connect_token($token)
+    {
+        if ($token === '' || strlen($token) > 512) {
+            return null;
+        }
+
+        // Single-shot redeem: the staged row burns on CA's first successful
+        // claim, so give the pickup a wider window than the popup's poll.
+        return $this->poll_pull_based_connect_result($token, 10);
     }
 
     // ------------------------------------------------------------------

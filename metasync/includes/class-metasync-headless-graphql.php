@@ -860,7 +860,7 @@ class Metasync_Headless_Graphql
      * Resolve the field on a post-type node.
      *
      * @param mixed $source Node model WPGraphQL is resolving.
-     * @return array|null
+     * @return array|\GraphQL\Deferred|null
      */
     public static function resolve_content_type($source)
     {
@@ -893,7 +893,9 @@ class Metasync_Headless_Graphql
                 # on null conflated "the front page is the blog index" with
                 # "the assigned posts page is a draft", and answered the second
                 # with the front page's own title and canonical.
-                return self::shape_payload(static::payload_for_blog_index());
+                return self::answer_page_backed(static::payload_for_blog_index(), static function () {
+                    return static::payload_for_blog_index();
+                });
             }
 
             return self::shape_payload(static::payload_for_post_type_archive($post_type));
@@ -907,12 +909,14 @@ class Metasync_Headless_Graphql
     /**
      * Resolve the front page root field.
      *
-     * @return array|null
+     * @return array|\GraphQL\Deferred|null
      */
     public static function resolve_home_page()
     {
         try {
-            return self::shape_payload(static::payload_for_home_page());
+            return self::answer_page_backed(static::payload_for_home_page(), static function () {
+                return static::payload_for_home_page();
+            });
         } catch (Throwable $e) {
             self::log_failure('resolve_home_page', $e);
 
@@ -923,17 +927,81 @@ class Metasync_Headless_Graphql
     /**
      * Resolve the blog index root field.
      *
-     * @return array|null
+     * @return array|\GraphQL\Deferred|null
      */
     public static function resolve_posts_page()
     {
         try {
-            return self::shape_payload(static::payload_for_posts_page());
+            return self::answer_page_backed(static::payload_for_posts_page(), static function () {
+                return static::payload_for_posts_page();
+            });
         } catch (Throwable $e) {
             self::log_failure('resolve_posts_page', $e);
 
             return null;
         }
+    }
+
+    /**
+     * Publish a home/posts-page/blog-index payload through the request-driven
+     * refresh path when a static page backs it, plainly otherwise.
+     *
+     * These root fields read the same stored post meta the page node does, so
+     * they owe it the same freshness: a site where WP-Cron never fires and the
+     * page is only ever asked for through a root field would otherwise serve
+     * frozen values indefinitely, while the identical query against the node
+     * refreshed. Routing through answer() also buys the whole existing
+     * machinery unchanged — request counting and ceiling, per-request dedup by
+     * the same `post:<id>` key (a query naming both the root field and the
+     * node publishes one consistent answer), outcome accounting and history.
+     *
+     * Payloads with nothing stored keep the plain path: a posts-on-front
+     * homepage reads live site values (object_id 0 — no storage, nothing to
+     * refresh) and author or post-type-archive payloads are live reads by
+     * construction, which is why they never come through here at all.
+     *
+     * @param mixed   $payload Stored payload as resolved by the entry point.
+     * @param callable $reread Re-runs the same entry point after a write.
+     * @return array|\GraphQL\Deferred|null
+     */
+    private static function answer_page_backed($payload, callable $reread)
+    {
+        $page_id = self::page_backed_post_id($payload);
+
+        if ($page_id > 0) {
+            return self::answer('post', $page_id, null, $payload, $reread);
+        }
+
+        return self::shape_payload($payload);
+    }
+
+    /**
+     * The page id a root-field payload's storage lives on, or 0 when it has none.
+     *
+     * The payload object already names its own storage: a home or posts-page
+     * payload built from a static page carries that shape's object_type with
+     * the page's id, while the storage-less variants carry 0 — which is the
+     * entire routing decision, read rather than re-derived so it can never
+     * disagree with the surface that built the payload.
+     *
+     * @param mixed $payload
+     * @return int
+     */
+    private static function page_backed_post_id($payload)
+    {
+        if (!($payload instanceof Metasync_Headless_Seo_Data)) {
+            return 0;
+        }
+
+        $type = (string) $payload->get('object_type');
+
+        if ($type !== 'home' && $type !== 'posts_page') {
+            return 0;
+        }
+
+        $id = (int) $payload->get('object_id');
+
+        return $id > 0 ? $id : 0;
     }
 
     /**
@@ -1303,6 +1371,12 @@ class Metasync_Headless_Graphql
                 return $stored;
             }
 
+            # The refresh wrote through the meta API, so storage is ahead of the
+            # request memo this payload was first built into. Drop this object's
+            # memoised copy only — a full flush would also discard payloads the
+            # request already built for objects it did not refresh.
+            static::forget_payload($type, (int) $id);
+
             $refreshed = $reread();
             $answer    = $refreshed instanceof Metasync_Headless_Seo_Data ? self::shape($refreshed) : $stored;
 
@@ -1344,21 +1418,7 @@ class Metasync_Headless_Graphql
         self::$history_recorded[$key] = true;
         $started = self::$history_started[$key] ?? microtime(true);
         $duration = (int) round((microtime(true) - $started) * 1000);
-        $reason_map = array(
-            Metasync_Headless_Refresh_Job::OUTCOME_FRESH => 'timestamp_fresh',
-            Metasync_Headless_Refresh_Job::OUTCOME_REFRESHED => 'live_success',
-            Metasync_Headless_Refresh_Job::OUTCOME_UNCHANGED => 'live_unchanged',
-            Metasync_Headless_Refresh_Job::OUTCOME_EMPTY => 'empty_response',
-            Metasync_Headless_Refresh_Job::OUTCOME_NO_URL => 'no_frontend_url',
-            Metasync_Headless_Refresh_Job::OUTCOME_LOCKED => 'refresh_locked',
-            Metasync_Headless_Refresh_Job::OUTCOME_RATE_LIMITED => 'rate_limited',
-            Metasync_Headless_Refresh_Job::OUTCOME_BREAKER_OPEN => 'breaker_open',
-            Metasync_Headless_Refresh_Job::OUTCOME_FAILED => 'transport_failed',
-            Metasync_Headless_Refresh_Job::OUTCOME_DISABLED => 'refresh_disabled',
-            'request_too_large' => 'request_too_large',
-            'budget_exhausted' => 'budget_exhausted',
-        );
-        $reason = $reason_map[$outcome] ?? 'refresh_outcome';
+        $reason = Metasync_Headless_Refresh_History::reason_for($outcome);
 
         Metasync_Headless_Refresh_History::record(
             $type,
@@ -1462,6 +1522,22 @@ class Metasync_Headless_Graphql
     protected static function payload_for_post($post_id)
     {
         return Metasync_Headless_Seo_Surface::for_post($post_id);
+    }
+
+    /**
+     * Drop the request memo for one object's payload, after a live refresh
+     * wrote new values for it and the re-read below must see them.
+     *
+     * A seam beside the payload readers, for the same reason: tests drive the
+     * invalidation without standing up the surface's storage.
+     *
+     * @param string $object_type
+     * @param int    $object_id
+     * @return void
+     */
+    protected static function forget_payload($object_type, $object_id)
+    {
+        Metasync_Headless_Seo_Surface::forget($object_type, $object_id);
     }
 
     /**

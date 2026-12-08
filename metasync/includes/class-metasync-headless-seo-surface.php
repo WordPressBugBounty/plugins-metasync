@@ -889,6 +889,26 @@ class Metasync_Headless_Seo_Surface
     }
 
     /**
+     * Drop one object's memoised payload, so the next read rebuilds it.
+     *
+     * A live refresh writes new values through the meta API mid-request; without
+     * this the request memo keeps serving the payload it built before the write,
+     * and the request that paid for the refresh publishes stale values. Surgical
+     * by design: flushing everything would also throw away payloads this request
+     * already paid to build — connection batching's page of posts, Yoast's
+     * taxonomy option — for objects that were not refreshed.
+     *
+     * @param string $object_type 'post' or 'term' (the object types the
+     *                             live-refresh path can write).
+     * @param int    $object_id
+     * @return void
+     */
+    public static function forget($object_type, $object_id)
+    {
+        unset(self::$payload_cache[self::payload_cache_key($object_type, $object_id)]);
+    }
+
+    /**
      * Build a collision-proof request-cache key.
      *
      * @param string $object_type

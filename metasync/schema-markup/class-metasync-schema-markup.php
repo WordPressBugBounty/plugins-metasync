@@ -4320,14 +4320,20 @@ class Metasync_Schema_Markup
         // Sanitize fields before saving (same as Classic Editor path)
         $fields = $this->sanitize_schema_fields(is_array($fields) ? $fields : [], $schema_type);
 
-        // Get existing schema data
+        // Get existing schema data. A non-array (empty, corrupted to a string
+        // by an external writer) starts fresh rather than fataling on the
+        // ['types'] offset access below — the metabox and OTTO writers guard
+        // the same way.
         $schema_data = get_post_meta($post_id, 'metasync_schema_markup', true);
-        if (empty($schema_data)) {
+        if (!is_array($schema_data)) {
             $schema_data = ['enabled' => true, 'types' => []];
         }
 
         // Find and update or add the schema type
         $found = false;
+        if (!is_array($schema_data['types'] ?? null)) {
+            $schema_data['types'] = [];
+        }
         foreach ($schema_data['types'] as &$type_data) {
             if ($type_data['type'] === $schema_type) {
                 $type_data['fields'] = $fields;
@@ -4345,7 +4351,9 @@ class Metasync_Schema_Markup
         }
 
         // Save updated schema data
-        update_post_meta($post_id, 'metasync_schema_markup', $schema_data);
+        // WordPress unslashes metadata before serialization; slash the complete
+        // value so escaped JSON inside OTTO's persistent copy stays valid.
+        update_post_meta($post_id, 'metasync_schema_markup', wp_slash($schema_data));
 
         // Validate
         $validation_warnings = $this->validate_schema_requirements($post_id, $schema_type, $fields);
@@ -4591,6 +4599,16 @@ class Metasync_Schema_Markup
     {
         $rm_data = $this->build_schema_block($post_id, $type, $fields);
         if ($rm_data === null) {
+            return;
+        }
+
+        // WooCommerce owns the Product node (active, override OFF): skip the
+        // write so the sparse synced block neither displaces Rank Math's
+        // richer auto-generated Product nor adds a second Product node where
+        // WooCommerce's own markup still renders. Any rank_math_schema_Product
+        // meta already on the post is left untouched, so a user's own Rank Math
+        // configuration is kept.
+        if (isset($rm_data['@type']) && $rm_data['@type'] === 'Product' && self::woocommerce_owns_product_schema($post_id)) {
             return;
         }
 

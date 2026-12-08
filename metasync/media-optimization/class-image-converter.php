@@ -25,6 +25,14 @@ class Metasync_Image_Converter {
     private const EXT_AVIF = '.avif';
     private const EXT_WEBP = '.webp';
     private const ORIGINAL_EXT_PATTERN = '/\.(jpe?g|png)$/i';
+
+    /**
+     * Post meta holding the upload-relative paths of the alongside
+     * .webp/.avif files this plugin created for an attachment. Delete/revert
+     * cleanup removes exactly these files (plus ownership-verified legacy
+     * siblings) and nothing else.
+     */
+    private const CONVERTED_FILES_META = '_metasync_converted_files';
     private const MAX_CONVERT_BYTES = 10 * 1024 * 1024;
 
     /**
@@ -178,17 +186,33 @@ class Metasync_Image_Converter {
         // default cap.
         static::reset_time_limit();
 
+        // Alongside files created here are recorded so delete/revert cleanup
+        // only ever removes files this plugin created for THIS attachment —
+        // never a same-basename .webp/.avif that another attachment owns.
+        // Replace-strategy files become the attachment's own files (deleted
+        // by core), so they are not recorded.
+        $alongside_files = [];
+
         // Convert main/full file (downscaled to $max_dim if it exceeds the limit)
-        $converted = $this->convert_file($file, $format, $quality, $max_dim);
+        $converted = $this->convert_file($file, $format, $quality, $max_dim, $attachment_id);
 
         if ($converted && $strategy === 'replace') {
             $this->replace_original($attachment_id, $file, $converted, $metadata, $format);
             update_post_meta($attachment_id, '_metasync_replaced_original', '1');
+        } elseif ($converted) {
+            $alongside_files[] = $converted;
         }
 
         // Convert sub-sizes (thumbnails, medium, large, etc.) with memory management
         if (!empty($this->settings['convert_existing_sizes']) && !empty($metadata['sizes'])) {
-            static::convert_subsizes($metadata['sizes'], dirname($file), $format, $quality, $strategy);
+            $alongside_files = array_merge(
+                $alongside_files,
+                static::convert_subsizes($metadata['sizes'], dirname($file), $format, $quality, $strategy, $attachment_id)
+            );
+        }
+
+        if ($alongside_files) {
+            self::record_converted_files($attachment_id, $alongside_files);
         }
 
         // Record the conversion for BOTH strategies so the image reports as
@@ -242,10 +266,15 @@ class Metasync_Image_Converter {
         // Store original file size before conversion for savings display
         $original_size = filesize($file);
 
-        $converted = self::do_convert_file($file, $format, $quality, $max_dim);
+        // static:: so test doubles can substitute the encoder step.
+        $converted = static::do_convert_file($file, $format, $quality, $max_dim, $attachment_id);
         if (!$converted) {
             return false;
         }
+
+        // Alongside siblings created below are recorded so delete/revert
+        // cleanup only removes files this plugin made for THIS attachment.
+        $alongside_files = ($strategy === 'replace') ? [] : [$converted];
 
         // Store original size meta for savings calculation
         if ($original_size) {
@@ -264,11 +293,18 @@ class Metasync_Image_Converter {
         if (!empty($settings['convert_existing_sizes'])) {
             $metadata = wp_get_attachment_metadata($attachment_id);
             if ($metadata && !empty($metadata['sizes'])) {
-                static::convert_subsizes($metadata['sizes'], dirname($file), $format, $quality, $strategy);
+                $alongside_files = array_merge(
+                    $alongside_files,
+                    static::convert_subsizes($metadata['sizes'], dirname($file), $format, $quality, $strategy, $attachment_id)
+                );
                 if ($strategy === 'replace') {
                     wp_update_attachment_metadata($attachment_id, $metadata);
                 }
             }
+        }
+
+        if ($alongside_files) {
+            self::record_converted_files($attachment_id, $alongside_files);
         }
 
         if ($strategy === 'replace') {
@@ -330,33 +366,21 @@ class Metasync_Image_Converter {
             return false; // Cannot revert replace strategy
         }
 
-        $ext = self::get_format_extension($format);
-
-        // Delete converted full-size file
-        // `$converted_path !== $file` guards against deleting the attachment's
-        // own file when the extension pattern doesn't match (e.g. the attached file is
-        // already .webp/.avif and preg_replace returns the path unchanged).
-        $converted_path = preg_replace(self::ORIGINAL_EXT_PATTERN, $ext, $file);
-        if ($converted_path && $converted_path !== $file && file_exists($converted_path)) {
-            @wp_delete_file($converted_path);
-        }
-
-        // Delete converted sub-sizes
-        $metadata = wp_get_attachment_metadata($attachment_id);
-        if ($metadata && !empty($metadata['sizes'])) {
-            $upload_dir = dirname($file);
-            foreach ($metadata['sizes'] as $size_data) {
-                $size_path      = $upload_dir . '/' . $size_data['file'];
-                $size_converted = preg_replace(self::ORIGINAL_EXT_PATTERN, $ext, $size_path);
-                if ($size_converted && $size_converted !== $size_path && file_exists($size_converted)) {
-                    @wp_delete_file($size_converted);
-                }
+        // Delete only the alongside files this plugin created for THIS
+        // attachment (the recorded list when present, or the recorded
+        // format's siblings for legacy conversions), skipping any file
+        // another attachment owns — e.g. a separately uploaded .webp with
+        // the same basename.
+        foreach (self::collect_owned_converted_paths($attachment_id) as $converted_path) {
+            if (file_exists($converted_path) && !self::owned_by_other_attachment($converted_path, $attachment_id)) {
+                @wp_delete_file($converted_path);
             }
         }
 
         delete_post_meta($attachment_id, '_metasync_converted_format');
         delete_post_meta($attachment_id, '_metasync_original_filesize');
         delete_post_meta($attachment_id, '_metasync_replaced_original');
+        delete_post_meta($attachment_id, self::CONVERTED_FILES_META);
 
         // Cached pages may still contain <picture> markup referencing the
         // converted files just deleted — flush them.
@@ -375,6 +399,12 @@ class Metasync_Image_Converter {
      * strategy's converted files ARE the attachment files and are removed by
      * core, so nothing extra is needed there.
      *
+     * Only files this plugin created for THIS attachment are removed: the
+     * recorded file list when present, else (for conversions made by older
+     * plugin versions) the recorded format's extension-swapped siblings.
+     * A same-basename .webp/.avif uploaded as its own attachment is never
+     * ours to delete, so ownership is verified before every unlink.
+     *
      * @param int $attachment_id Attachment being deleted.
      */
     public static function cleanup_on_delete(int $attachment_id): void {
@@ -389,31 +419,191 @@ class Metasync_Image_Converter {
             return;
         }
 
-        // Prefer the recorded format; fall back to both next-gen extensions
-        // when the format is unknown (e.g. created by an older plugin version).
-        $format = get_post_meta($attachment_id, '_metasync_converted_format', true);
-        $exts   = $format ? [self::get_format_extension($format)] : [self::EXT_WEBP, self::EXT_AVIF];
+        foreach (self::collect_owned_converted_paths($attachment_id) as $converted) {
+            if (file_exists($converted) && !self::owned_by_other_attachment($converted, $attachment_id)) {
+                @wp_delete_file($converted);
+            }
+        }
+    }
 
-        // Collect the full-size file plus every registered sub-size.
-        $paths    = [$file];
-        $metadata = wp_get_attachment_metadata($attachment_id);
+    /**
+     * Record the alongside files created for an attachment so later
+     * delete/revert cleanup removes exactly those files and nothing else.
+     *
+     * @param string[] $absolute_paths Absolute paths of converted alongside files.
+     */
+    private static function record_converted_files(int $attachment_id, array $absolute_paths): void {
+        $existing = get_post_meta($attachment_id, self::CONVERTED_FILES_META, true);
+        $existing = is_array($existing) ? $existing : [];
+
+        if (!$existing) {
+            // First recording for this attachment. A conversion made by an
+            // older plugin version left no list — seed it with that
+            // conversion's swapped siblings so a later format flip +
+            // re-convert cannot orphan the old-format files. This runs
+            // BEFORE the caller updates _metasync_converted_format, so the
+            // legacy format read here is the one those files were created
+            // with (the ownership check at delete time still guards them).
+            foreach (self::legacy_converted_paths($attachment_id) as $legacy_abs) {
+                $legacy_rel = self::uploads_relative_path($legacy_abs);
+                if ($legacy_rel !== null && !in_array($legacy_rel, $existing, true)) {
+                    $existing[] = $legacy_rel;
+                }
+            }
+        }
+
+        foreach ($absolute_paths as $abs_path) {
+            $rel = self::uploads_relative_path((string) $abs_path);
+            if ($rel === null || in_array($rel, $existing, true)) {
+                continue;
+            }
+            $existing[] = $rel;
+        }
+
+        if ($existing) {
+            update_post_meta($attachment_id, self::CONVERTED_FILES_META, $existing);
+        }
+    }
+
+    /**
+     * Map an absolute upload file path to its uploads-relative form
+     * (e.g. '2026/11/photo.webp'). Null when the path is outside uploads.
+     */
+    private static function uploads_relative_path(string $abs_path): ?string {
+        $upload_dir = wp_get_upload_dir();
+        $base       = isset($upload_dir['basedir']) ? rtrim(str_replace('\\', '/', (string) $upload_dir['basedir']), '/') : '';
+        $norm       = str_replace('\\', '/', $abs_path);
+
+        if ($base === '' || strpos($norm, $base . '/') !== 0) {
+            return null;
+        }
+
+        return substr($norm, strlen($base) + 1);
+    }
+
+    /**
+     * Absolute paths of the alongside .webp/.avif files this plugin created
+     * for the attachment: the recorded file list when present, else (for
+     * conversions made by older plugin versions) the extension-swapped
+     * siblings of the attachment's files for the RECORDED format only.
+     *
+     * Empty for attachments MetaSync never converted — those have no files
+     * of ours to clean, which is what stops a same-basename .webp/.avif
+     * belonging to another attachment from being cross-deleted.
+     *
+     * @return string[]
+     */
+    private static function collect_owned_converted_paths(int $attachment_id): array {
+        $paths    = [];
+        $recorded = get_post_meta($attachment_id, self::CONVERTED_FILES_META, true);
+
+        if (is_array($recorded) && $recorded) {
+            $upload_dir = wp_get_upload_dir();
+            $base       = isset($upload_dir['basedir']) ? rtrim(str_replace('\\', '/', (string) $upload_dir['basedir']), '/') : '';
+            if ($base !== '') {
+                foreach ($recorded as $rel) {
+                    // Defense-in-depth: only sane upload-relative paths are ever
+                    // resolved back to disk paths.
+                    if (!is_string($rel) || $rel === '' || strpos($rel, '..') !== false || strpbrk($rel, ':\\') !== false) {
+                        continue;
+                    }
+                    $paths[] = $base . '/' . ltrim($rel, '/');
+                }
+            }
+        }
+
+        // Legacy conversion (older plugin version): no recorded list, but the
+        // format meta proves the attachment was converted by this plugin, so
+        // the recorded format's swapped siblings are still ours to clean.
+        // Unioned with the recorded list (duplicates removed) so a re-convert
+        // that flipped formats still sweeps the previous format's files.
+        foreach (self::legacy_converted_paths($attachment_id) as $legacy) {
+            if (!in_array($legacy, $paths, true)) {
+                $paths[] = $legacy;
+            }
+        }
+
+        return $paths;
+    }
+
+    /**
+     * Absolute paths of the extension-swapped .webp/.avif siblings of the
+     * attachment's current files for its RECORDED format — the files a
+     * conversion made by an older plugin version would have created.
+     * Empty when the attachment has no _metasync_converted_format meta.
+     *
+     * @return string[]
+     */
+    private static function legacy_converted_paths(int $attachment_id): array {
+        $format = get_post_meta($attachment_id, '_metasync_converted_format', true);
+        if (!$format) {
+            return [];
+        }
+
+        $file = get_attached_file($attachment_id);
+        if (!$file) {
+            return [];
+        }
+
+        $ext        = self::get_format_extension($format);
+        $candidates = [$file];
+        $metadata   = wp_get_attachment_metadata($attachment_id);
         if (is_array($metadata) && !empty($metadata['sizes'])) {
             $dir = dirname($file);
             foreach ($metadata['sizes'] as $size_data) {
                 if (!empty($size_data['file'])) {
-                    $paths[] = $dir . '/' . $size_data['file'];
+                    $candidates[] = $dir . '/' . $size_data['file'];
                 }
             }
         }
 
-        foreach ($paths as $path) {
-            foreach ($exts as $ext) {
-                $converted = preg_replace(self::ORIGINAL_EXT_PATTERN, $ext, $path);
-                if ($converted && $converted !== $path && file_exists($converted)) {
-                    @wp_delete_file($converted);
-                }
+        $paths = [];
+        foreach ($candidates as $path) {
+            $converted = preg_replace(self::ORIGINAL_EXT_PATTERN, $ext, $path);
+            if ($converted && $converted !== $path) {
+                $paths[] = $converted;
             }
         }
+        return $paths;
+    }
+
+    /**
+     * True when $abs_path is referenced by an attachment OTHER than
+     * $attachment_id — as its main file (_wp_attached_file), inside its
+     * image metadata (a sub-size), or in its recorded converted-files list —
+     * mirroring the thumbnail-ownership check core performs in
+     * wp_delete_attachment_files(). The converted-files branch catches two
+     * same-stem SOURCE attachments (e.g. photo.png and photo.jpg) whose
+     * swapped destinations collide: neither core meta references the
+     * alongside file, only the other attachment's list does.
+     */
+    private static function owned_by_other_attachment(string $abs_path, int $attachment_id): bool {
+        global $wpdb;
+
+        // Without a database (CLI harnesses) there is no ownership data;
+        // fail open so recorded/legacy cleanup still removes our own files.
+        if (!isset($wpdb) || !is_object($wpdb) || !method_exists($wpdb, 'get_var')) {
+            return false;
+        }
+
+        $rel = self::uploads_relative_path($abs_path);
+        if ($rel === null) {
+            return false;
+        }
+
+        $owner = $wpdb->get_var($wpdb->prepare( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- mirrors core's wp_delete_attachment_files() ownership lookup; no WP API equivalent
+            "SELECT post_id FROM {$wpdb->postmeta} WHERE post_id <> %d AND ("
+            . "(meta_key = '_wp_attached_file' AND meta_value = %s)"
+            . " OR (meta_key = '_wp_attachment_metadata' AND meta_value LIKE %s)"
+            . " OR (meta_key = '_metasync_converted_files' AND meta_value LIKE %s)"
+            . ') LIMIT 1',
+            $attachment_id,
+            $rel,
+            '%' . $wpdb->esc_like('"' . basename($abs_path) . '"') . '%',
+            '%' . $wpdb->esc_like('"' . $rel . '"') . '%'
+        ));
+
+        return (bool) $owner;
     }
 
     // ── Core Conversion (static, reusable) ──
@@ -507,14 +697,19 @@ class Metasync_Image_Converter {
      * disabled, bails out before PHP's limit is hit) so a heavy multi-size
      * image cannot trigger a max_execution_time fatal.
      *
-     * @param array  $sizes      Reference to $metadata['sizes'].
-     * @param string $upload_dir Directory containing the sub-size files.
-     * @param string $format     Target format (webp|avif).
-     * @param int    $quality    Compression quality.
-     * @param string $strategy   Conversion strategy (replace|alongside).
+     * @param array  $sizes         Reference to $metadata['sizes'].
+     * @param string $upload_dir    Directory containing the sub-size files.
+     * @param string $format        Target format (webp|avif).
+     * @param int    $quality       Compression quality.
+     * @param string $strategy      Conversion strategy (replace|alongside).
+     * @param int    $attachment_id Attachment the sub-sizes belong to (0 to
+     *                              skip the destination-ownership guard).
+     * @return string[] Absolute paths of the alongside (non-replace) converted
+     *                  files this pass created, for ownership recording.
      */
-    protected static function convert_subsizes(array &$sizes, string $upload_dir, string $format, int $quality, string $strategy): void {
+    protected static function convert_subsizes(array &$sizes, string $upload_dir, string $format, int $quality, string $strategy, int $attachment_id = 0): array {
         $pass_started = microtime(true);
+        $alongside    = [];
 
         foreach ($sizes as $size_name => &$size_data) {
             // Cap the total synchronous sub-size pass so the
@@ -551,7 +746,7 @@ class Metasync_Image_Converter {
                 continue;
             }
 
-            $size_converted = static::do_convert_file($size_file, $format, $quality);
+            $size_converted = static::do_convert_file($size_file, $format, $quality, 0, $attachment_id);
 
             if ($size_converted && $size_converted !== $size_file && $strategy === 'replace' && file_exists($size_converted) && filesize($size_converted) > 0) {
                 // Rewrite content references BEFORE unlinking — galleries,
@@ -564,12 +759,17 @@ class Metasync_Image_Converter {
                 $size_data['mime-type'] = "image/{$format}";
             } elseif ($size_converted && $strategy === 'replace') {
                 error_log('[MetaSync Media Opt] Sub-size conversion produced invalid output, original preserved: ' . self::redact_path($size_file)); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- genuine failure path, bounded, no secrets
+            } elseif ($size_converted) {
+                // Alongside sibling — remember it for ownership recording.
+                $alongside[] = $size_converted;
             }
 
             // Release cyclic references between sub-size conversions
             gc_collect_cycles();
         }
         unset($size_data);
+
+        return $alongside;
     }
 
     /**
@@ -607,8 +807,16 @@ class Metasync_Image_Converter {
      * When $max_dimensions is greater than zero and the source exceeds it on
      * either axis, the image is downscaled (aspect ratio preserved) before
      * encoding. This lowers the encoder's pixel buffer and shrinks output.
+     *
+     * When $attachment_id is given and the swapped-extension destination
+     * already exists AND belongs to a different attachment (e.g. logo.png and
+     * a separately uploaded logo.webp in the same folder), the conversion is
+     * skipped rather than overwriting that attachment's file.
+     *
+     * @param int $attachment_id Attachment the source belongs to (0 to skip
+     *                           the destination-ownership guard).
      */
-    protected static function do_convert_file(string $source, string $format, int $quality, int $max_dimensions = 0): ?string {
+    protected static function do_convert_file(string $source, string $format, int $quality, int $max_dimensions = 0, int $attachment_id = 0): ?string {
         if (!file_exists($source)) {
             return null;
         }
@@ -653,6 +861,15 @@ class Metasync_Image_Converter {
 
         $ext = self::get_format_extension($format);
         $dest = preg_replace(self::ORIGINAL_EXT_PATTERN, $ext, $source);
+
+        // The swapped-extension path may belong to a DIFFERENT attachment.
+        // Overwriting it would corrupt that attachment's file, so skip the
+        // conversion; unowned destinations (first conversion, re-runs of our
+        // own alongside files) are unaffected.
+        if ($attachment_id > 0 && $dest && file_exists($dest) && self::owned_by_other_attachment($dest, $attachment_id)) {
+            error_log('[MetaSync Media Opt] Destination belongs to another attachment, skipping conversion: ' . self::redact_path($dest)); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- genuine failure path, bounded, no secrets
+            return null;
+        }
 
         // Try Imagick first, fall back to GD if it fails (e.g. missing encode delegate)
         if (extension_loaded('imagick')) {
@@ -907,8 +1124,8 @@ class Metasync_Image_Converter {
     /**
      * Instance wrapper around static conversion method.
      */
-    private function convert_file(string $source, string $format, int $quality, int $max_dimensions = 0): ?string {
-        return self::do_convert_file($source, $format, $quality, $max_dimensions);
+    private function convert_file(string $source, string $format, int $quality, int $max_dimensions = 0, int $attachment_id = 0): ?string {
+        return static::do_convert_file($source, $format, $quality, $max_dimensions, $attachment_id);
     }
 
     /**

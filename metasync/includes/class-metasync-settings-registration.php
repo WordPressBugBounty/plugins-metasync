@@ -2150,6 +2150,179 @@ class Metasync_Settings_Registration
     }
 
     /**
+     * Strict canonical Local Business opening-hours range: 24-hour HH:MM-HH:MM.
+     *
+     * Hours 00-23 (24:00 is accepted as a closing time only), minutes 00-59.
+     * The front-end schema output (Metasync_Seo_Output::local_business_add_hours)
+     * applies the same pattern, so a value accepted here is treated as canonical
+     * by the output; a 24:00 close is emitted as Google's 23:59 end-of-day form.
+     */
+    const OPENING_HOURS_PATTERN = '/^(?:[01]\d|2[0-3]):[0-5]\d-(?:(?:[01]\d|2[0-3]):[0-5]\d|24:00)$/D';
+
+    /**
+     * Whether an opening-hours time is in the canonical HH:MM-HH:MM format.
+     *
+     * @param mixed $time Stored or submitted time value.
+     * @return bool
+     */
+    public static function is_valid_opening_hours($time)
+    {
+        return is_string($time) && preg_match(self::OPENING_HOURS_PATTERN, $time) === 1;
+    }
+
+    /**
+     * Normalize a Local Business opening-hours time to HH:MM-HH:MM.
+     *
+     * A value that is already canonical is returned byte-for-byte. Common,
+     * unambiguous formats are converted, e.g.:
+     *   "9am-5pm", "9 AM - 5 PM", "9:30am to 5:15pm" -> "09:00-17:00" style
+     *   "09.00-17.00", "9:00 - 17:00", "9.00–17.00"  -> "09:00-17:00"
+     * Anything else — notably ambiguous shapes such as "9-5" (no minutes and no
+     * am/pm) or "9-5pm" (meridiem on one side only) — is returned trimmed but
+     * otherwise unchanged, so the caller can flag it without losing the input.
+     *
+     * @param mixed $time Raw (already text-sanitized) time value.
+     * @return string The canonical value, or the trimmed original when it
+     *                cannot be normalized unambiguously.
+     */
+    public static function normalize_opening_hours($time)
+    {
+        $time = is_scalar($time) ? (string) $time : '';
+        if (self::is_valid_opening_hours($time)) {
+            return $time;
+        }
+
+        $trimmed = trim($time);
+        if ($trimmed === '' || self::is_valid_opening_hours($trimmed)) {
+            return $trimmed;
+        }
+
+        // No real opening-hours value is anywhere near this long. Bailing
+        // early keeps the regexes below trivially linear even for hostile
+        // input, instead of relying on the whitespace-collapse ordering.
+        if (strlen($trimmed) > 64) {
+            return $trimmed;
+        }
+
+        $value = strtolower((string) preg_replace('/\s+/u', ' ', $trimmed));
+        // Unicode dashes (en/em dash, minus) and "to" all mean a range separator.
+        $value = (string) preg_replace('/\s*(?:\x{2010}|\x{2011}|\x{2012}|\x{2013}|\x{2014}|\x{2212}|-|\bto\b)\s*/u', '-', $value);
+        // "a.m." / "p.m." -> "am" / "pm".
+        $value = (string) preg_replace('/(?<![a-z])([ap])\.?\s?m\b\.?/', '$1m', $value);
+
+        $parts = explode('-', $value);
+        if (count($parts) !== 2) {
+            return $trimmed;
+        }
+
+        $start = self::parse_opening_hours_time($parts[0]);
+        $end   = self::parse_opening_hours_time($parts[1]);
+        if ($start === null || $end === null) {
+            return $trimmed;
+        }
+
+        // Mixed notation ("9-5pm", "9am-17:00") is ambiguous: leave it alone.
+        if (($start['meridiem'] === null) !== ($end['meridiem'] === null)) {
+            return $trimmed;
+        }
+        // Bare 24-hour values need minutes: "9-5" could mean 09:00-17:00.
+        if ($start['meridiem'] === null && (!$start['has_minutes'] || !$end['has_minutes'])) {
+            return $trimmed;
+        }
+
+        $candidate = self::format_opening_hours_time($start) . '-' . self::format_opening_hours_time($end);
+
+        return self::is_valid_opening_hours($candidate) ? $candidate : $trimmed;
+    }
+
+    /**
+     * Parse one side of an opening-hours range ("9", "9am", "09.00", "5:30 pm").
+     *
+     * @param string $part
+     * @return array{hour:int, minute:int, meridiem:?string, has_minutes:bool}|null
+     */
+    private static function parse_opening_hours_time($part)
+    {
+        if (!preg_match('/^(\d{1,2})(?:[:.](\d{2}))?\s?(am|pm)?$/', trim($part), $m)) {
+            return null;
+        }
+
+        $hour        = (int) $m[1];
+        $has_minutes = isset($m[2]) && $m[2] !== '';
+        $minute      = $has_minutes ? (int) $m[2] : 0;
+        $meridiem    = $m[3] ?? null;
+
+        if ($minute > 59) {
+            return null;
+        }
+        if ($meridiem !== null) {
+            if ($hour < 1 || $hour > 12) {
+                return null;
+            }
+            $hour = $hour % 12 + ($meridiem === 'pm' ? 12 : 0);
+        } elseif ($hour > 24 || ($hour === 24 && $minute !== 0)) {
+            return null;
+        }
+
+        return array(
+            'hour'        => $hour,
+            'minute'      => $minute,
+            'meridiem'    => $meridiem,
+            'has_minutes' => $has_minutes,
+        );
+    }
+
+    /**
+     * @param array{hour:int, minute:int} $time
+     * @return string HH:MM
+     */
+    private static function format_opening_hours_time(array $time)
+    {
+        return sprintf('%02d:%02d', $time['hour'], $time['minute']);
+    }
+
+    /**
+     * Sanitize and normalize the submitted Local Business times[] list.
+     *
+     * Every row is kept (the days[]/times[] arrays are parallel, so dropping
+     * a row would misalign them, and the user must still see what they typed).
+     * Recognised formats are rewritten to HH:MM-HH:MM; a non-empty value that
+     * remains non-canonical raises ONE non-blocking settings warning per save,
+     * so the rest of the option still saves.
+     *
+     * @param array $times Raw submitted times.
+     * @return array Sanitized times, same keys and order.
+     */
+    public static function local_seo_normalize_opening_hours(array $times)
+    {
+        $invalid = array();
+        foreach ($times as $i => $time) {
+            $time      = self::normalize_opening_hours(sanitize_text_field(is_scalar($time) ? (string) $time : ''));
+            $times[$i] = $time;
+            if ($time !== '' && !self::is_valid_opening_hours($time)) {
+                $invalid[] = $time;
+            }
+        }
+
+        if (!empty($invalid) && function_exists('add_settings_error')) {
+            add_settings_error(
+                'metasync_messages',
+                'metasync_local_seo_invalid_opening_hours',
+                sprintf(
+                    /* translators: %s: comma-separated list of the invalid opening-hours values */
+                    __('Some Local Business opening hours are not in the 24-hour HH:MM-HH:MM format (e.g. 09:00-17:00) and will not appear in the schema markup: %s. The other settings were saved.', 'metasync'),
+                    implode(', ', array_map(static function ($v) {
+                        return '"' . $v . '"';
+                    }, array_unique($invalid)))
+                ),
+                'warning'
+            );
+        }
+
+        return $times;
+    }
+
+    /**
      * Sanitize posted Quick Links rows (up to 5).
      *
      * Shared by the native options.php sanitizer and the AJAX save handler
@@ -2650,7 +2823,25 @@ class Metasync_Settings_Registration
             );
         }
         if (isset($input['localseo']['times'])) {
-            $new_input['localseo']['times'] = array_map('sanitize_text_field', (array) $input['localseo']['times']);
+            // Normalizes recognised formats to HH:MM-HH:MM and warns (without
+            // blocking the save) about rows that stay non-canonical.
+            $new_input['localseo']['times'] = self::local_seo_normalize_opening_hours((array) $input['localseo']['times']);
+        }
+        // The opening-hours form always posts this sentinel. When every row was
+        // deleted no days/times keys are posted at all, so write an explicit
+        // empty list; clears_a_stored_list() in merge_option_layers() then
+        // replaces the stored sequential list instead of keeping it. Writers
+        // that post no sentinel (other tabs, the wizard/MCP writers) leave the
+        // stored hours alone. The sentinel is removed from the raw $input layer
+        // so it is never persisted.
+        if (isset($input['localseo']['opening_hours_present'])) {
+            if (!isset($new_input['localseo']['days'])) {
+                $new_input['localseo']['days'] = array();
+            }
+            if (!isset($new_input['localseo']['times'])) {
+                $new_input['localseo']['times'] = array();
+            }
+            unset($input['localseo']['opening_hours_present']);
         }
         if (isset($input['localseo']['phonetype'])) {
             $new_input['localseo']['phonetype'] = array_map('sanitize_text_field', (array) $input['localseo']['phonetype']);
@@ -5234,9 +5425,11 @@ class Metasync_Settings_Registration
             if (!class_exists('Metasync_Bing_Instant_Index')) {
                 require_once plugin_dir_path(dirname(__FILE__)) . 'bing-index/class-metasync-bing-instant-index.php';
             }
-            Metasync_Bing_Instant_Index::register_virtual_key($safe_key);
-
-            if (file_exists($file_path)) {
+            // Remove a stale physical {key}.txt only for a key that validated.
+            // An invalid or reserved name (e.g. "ads") must never delete the
+            // operator's real root file.
+            $key_registered = Metasync_Bing_Instant_Index::register_virtual_key($safe_key);
+            if ($key_registered && file_exists($file_path)) { // nosemgrep: php.lang.security.injection.tainted-filename.tainted-filename -- false positive: $file_path is realpath-confined to ABSPATH above and the stem validated via is_valid_key()
                 @wp_delete_file($file_path);
             }
 

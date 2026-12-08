@@ -4,7 +4,7 @@ Tags: seo, ai seo, otto, otto seo, schema
 Requires at least: 6.3
 Tested up to: 7.1
 Requires PHP: 8.1
-Stable tag: 2.7.9
+Stable tag: 2.7.10
 License: GPL v3
 License URI: https://www.gnu.org/licenses/gpl-3.0.txt
 
@@ -64,7 +64,7 @@ Search Atlas is a companion plugin for the Search Atlas platform, an external se
 The plugin can send limited usage analytics to Search Atlas so we can see which features are used and find problems. It is off until a site administrator clicks "Allow" in the admin notice, and it can be turned off anytime in Settings. When on, events are sent to a PostHog analytics instance hosted by Search Atlas (posthog.internal.searchatlas.com). The data includes your site URL, plugin version, WordPress and PHP versions, the user's role, and feature usage, linked to a hashed site ID. We do not collect passwords, API keys, post content, names, or email addresses. This data is covered by the Search Atlas [Privacy Policy](https://searchatlas.com/privacy-policy/).
 
 ### Visitor analytics (per site, off by default)
-When OTTO Visitor Analytics is switched on for your site in Search Atlas, the plugin adds a small analytics script from Search Atlas (dashboard.searchatlas.com) to your public pages. It measures real visitor traffic so OTTO can report on it, and depending on your settings it can include session replay and heatmaps. The script handles visitor consent, Global Privacy Control and Do Not Track signals itself, and it is not added for logged-in users who can edit posts, such as administrators and editors. The plugin itself does not read or store visitor data. You can switch visitor analytics off anytime in Search Atlas, and the script stops being added to your pages. This data is covered by the Search Atlas [Privacy Policy](https://searchatlas.com/privacy-policy/).
+When OTTO Visitor Analytics is switched on for your site in Search Atlas, the plugin adds a small analytics script from Search Atlas (dashboard.searchatlas.com) to your public pages. It measures real visitor traffic so OTTO can report on it, and depending on your settings it can include session replay and heatmaps. The script handles visitor consent, Global Privacy Control and Do Not Track signals itself, and it is not added for logged-in users who can edit other people's posts, such as administrators and editors. The plugin itself does not read or store visitor data. You can switch visitor analytics off anytime in Search Atlas, and the script stops being added to your pages. This data is covered by the Search Atlas [Privacy Policy](https://searchatlas.com/privacy-policy/).
 
 ### Error and performance reports (always on)
 To help us find and fix bugs, the plugin automatically sends error and performance reports to Search Atlas. When the plugin hits a PHP error, or runs slowly, it sends the error message, performance timings, the plugin, WordPress and PHP versions, and the site address to a Sentry error-tracking service hosted by Search Atlas (wordpress.telemetry.infra.searchatlas.com). These reports are not optional and are separate from the usage analytics above. We do not collect passwords, API keys, post content, names, or email addresses. This data is covered by the Search Atlas [Privacy Policy](https://searchatlas.com/privacy-policy/).
@@ -112,10 +112,45 @@ Yes. The 404 Monitor logs every not-found URL with hit counts and suggests redir
 12. White Label Branding
 
 == Upgrade Notice ==
-= 2.7.4 =
-2.7.4 protects the plugin authorization token, reports lost connections only after repeated failures, and makes REST publishing, imports and OTTO link handling more reliable. Update for the latest security and stability improvements.
+= 2.7.8 =
+2.7.8 brings important fixes for SEO output, OTTO behavior and settings, plus stability improvements. Updating takes about a minute and all of your settings are preserved.
 
 == Changelog ==
+= 2.7.10 =
+* Fix: OTTO cache keys are built from a normalized URL so host, port and path variants of the same page share one cache entry and forged Host headers cannot drain API calls
+* Fix: Pages that merely contain the text "Fatal error" or "Parse error" are no longer wrongly excluded from OTTO optimization and caching
+* Fix: OTTO title de-duplication no longer removes inline SVG title elements
+* Fix: OTTO rendering repairs double-encoded HTML entities without altering correctly escaped content
+* Fix: Taxonomy archive schema suppression follows term-level structured data instead of a same-numbered post's meta
+* Fix: Product schema sync respects Rank Math ownership and no longer duplicates Product nodes on the frontend
+* Fix: Paginated pages get their own canonical URL and og:url instead of pointing back to page 1
+* Fix: Search visibility noindex settings are honored consistently across storage formats by sitemaps and MCP tools
+* Fix: Password-protected content is excluded from sitemaps, custom HTML pages and the video sitemap
+* Fix: robots.txt gains and removes the News and Video Sitemap lines correctly when those sitemaps are toggled
+* Fix: MCP robots tools read and validate the virtual robots.txt when no physical file exists
+* Fix: IndexNow submission events are cleared from the cron queue when the plugin is deactivated
+* Fix: The IndexNow key file writer refuses to overwrite protected root files such as ads.txt and robots.txt
+* Fix: LPS ZIP imports enforce an extension allowlist that blocks PHP and other executable variants
+* Fix: Headless GraphQL and REST SEO queries return freshly saved values instead of stale memoized ones
+* Fix: Headless live refresh now covers the home page, posts page, author and archive queries
+* Fix: The get custom page MCP tool requires a lookup identifier and rejects identifier-less calls with a clear validation error
+* Fix: Platform republish operations preserve fields that are not present in the update payload
+* Fix: The SEO inventory API no longer returns draft or private posts through status or type parameter bypasses
+* Fix: CSS minification rewrites relative url() and @import paths so relocated stylesheets keep loading their assets
+* Fix: Deferred JavaScript preserves execution order for scripts followed by inline scripts
+* Fix: Deleting an attachment no longer removes converted WebP/AVIF files belonging to another attachment
+* Fix: Schema markup saves preserve backslashes and stored JSON exactly through the block editor
+* Fix: Local Business opening hours are normalized and validated at save time with admin warnings for invalid rows
+* Fix: Clearing all Local Business opening-hours rows removes them from storage and schema output cleanly
+* Improvement: Local Business schema now emits openingHoursSpecification alongside openingHours
+* Improvement: Zero-touch Connect can accept an OTTO-initiated connection without manual key entry (ships disabled behind a platform feature flag)
+* Improvement: Update nudges escalate for outdated plugin versions with clearer calls to action
+* Improvement: The review request notice renders only on plugin screens and dismissal sticks per version
+* Fix: White-label settings saves report truthful per-field errors instead of generic success
+* Fix: White-label import failure notices explain the cooldown and retry behavior accurately on every path
+* Improvement: Report an Issue submissions are mirrored to product analytics with redaction and rate limiting
+* Improvement: The readme listing wording for Visitor analytics now matches the actual capability check
+
 = 2.7.9 =
 * Fix: The JavaScript minifier now uses a literal-aware scanner that preserves valid code across strings, comments, line endings, statement boundaries and escaped content
 * Fix: JavaScript minification hardening prevents corruption in additional valid syntax and keeps minified output parseable and behaviorally equivalent

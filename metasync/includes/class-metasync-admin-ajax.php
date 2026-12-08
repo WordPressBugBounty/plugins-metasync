@@ -998,6 +998,36 @@ class Metasync_Admin_Ajax
                 $sent_to_sentry = metasync_sentry_capture_feedback($feedback_data, $attachment);
             }
 
+            // Client reports are explicit support submissions, so mirror the
+            // bounded report payload independently of Sentry delivery. The
+            // Sentry outcome is included so PostHog can expose a feedback-path
+            // outage even while ordinary Sentry error events continue arriving.
+            if (class_exists('Metasync_PostHog')) {
+                try {
+                    $posthog = Metasync_PostHog::get_instance();
+                    $sentry_delivery_status = $sent_to_sentry ? 'delivered' : 'failed';
+                    if (in_array($sentry_failure_reason, array('telemetry_disabled', 'integration_unavailable'), true)) {
+                        $sentry_delivery_status = 'skipped';
+                    }
+                    $posthog->track_issue_report(array(
+                        'report_type' => $request_type,
+                        'severity' => $issue_severity,
+                        'message' => $request_type === 'feature' ? $issue_message : $feedback_message,
+                        'feature_title' => $feature_title,
+                        'feature_problem' => $feature_problem,
+                        'feature_solution' => $feature_solution,
+                        'sentry_delivery_status' => $sentry_delivery_status,
+                        'sentry_failure_reason' => $sent_to_sentry ? '' : $sentry_failure_reason,
+                        'is_whitelabel' => $whitelabel_context['is_whitelabel'],
+                        'whitelabel_brand_name' => $whitelabel_context['whitelabel_brand_name'],
+                    ));
+                } catch (Throwable $e) {
+                    if (defined('WP_DEBUG') && WP_DEBUG) {
+                        error_log('MetaSync: Client report PostHog mirror failed.'); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- debug-gated, no secrets
+                    }
+                }
+            }
+
             if ($sent_to_sentry) {
                 wp_send_json_success(array(
                     'message' => 'Report submitted successfully! Our team will review it shortly.',

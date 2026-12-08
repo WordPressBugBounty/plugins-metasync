@@ -339,7 +339,19 @@ class MCP_Tool_Get_Otto_Status extends MCP_Tool_Base {
                 // Get transient expiry for the OTTO cache
                 global $wpdb;
                 $site_id        = is_multisite() ? get_current_blog_id() : 0;
-                $normalized_url = rtrim(strtolower($url), '/');
+                // Same shared normalizer the cache itself uses, so a URL with a
+                // port or duplicated slashes still resolves to the entry the
+                // render path actually wrote (and not to a phantom key).
+                // Update-window guard: opcache can hold the previous release's
+                // class file after this one lands; fall back to the legacy
+                // key form rather than fataling the MCP tool. method_exists()
+                // leads because phpstan reports that line.
+                # @phpstan-ignore-next-line function.alreadyNarrowedType
+                if (method_exists('Metasync_Otto_Transient_Cache', 'normalize_cache_url')) {
+                    $normalized_url = Metasync_Otto_Transient_Cache::normalize_cache_url($url);
+                } else {
+                    $normalized_url = rtrim(strtolower($url), '/');
+                }
                 $url_hash       = md5($normalized_url);
                 $transient_key  = 'otto_suggestions_' . $site_id . '_' . $url_hash;
                 $timeout_key    = '_transient_timeout_' . $transient_key;

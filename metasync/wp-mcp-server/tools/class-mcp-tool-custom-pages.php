@@ -145,21 +145,34 @@ class MCP_Tool_Get_Custom_Page extends MCP_Tool_Base {
     }
 
     public function get_description() {
-        return 'Get a custom HTML page by ID or slug';
+        return 'Get a custom HTML page by ID (post_id or page_id) or slug. At least one identifier is required.';
     }
 
     public function get_input_schema() {
         return [
             'type' => 'object',
             'properties' => [
+                'post_id' => [
+                    'type' => 'integer',
+                    'minimum' => 1,
+                    'description' => 'Page post ID',
+                ],
                 'page_id' => [
                     'type' => 'integer',
-                    'description' => 'Page ID',
+                    'minimum' => 1,
+                    'description' => 'Page ID (legacy alias of post_id)',
                 ],
                 'slug' => [
                     'type' => 'string',
+                    'minLength' => 1,
                     'description' => 'Page slug',
                 ],
+            ],
+            // anyOf (not oneOf): an ID and a slug may be sent together; the ID wins.
+            'anyOf' => [
+                ['required' => ['post_id']],
+                ['required' => ['page_id']],
+                ['required' => ['slug']],
             ],
         ];
     }
@@ -171,15 +184,19 @@ class MCP_Tool_Get_Custom_Page extends MCP_Tool_Base {
         // Load custom pages class constants
         require_once plugin_dir_path(dirname(dirname(__FILE__))) . 'custom-pages/class-metasync-custom-pages.php';
 
-        $page_id = isset($params['page_id']) ? intval($params['page_id']) : null;
+        $page_id = isset($params['post_id']) ? intval($params['post_id']) : (isset($params['page_id']) ? intval($params['page_id']) : null);
         $slug = isset($params['slug']) ? sanitize_text_field($params['slug']) : null;
 
-        if (empty($page_id) && empty($slug)) {
-            throw new Exception('Either page_id or slug must be provided');
+        // Defensive fallback (e.g. a slug that sanitizes down to an empty
+        // string). A falsy-but-present slug like "0" is a real lookup, not a
+        // missing parameter, so absence is checked explicitly, not with
+        // empty().
+        if ($page_id === null && ($slug === null || $slug === '')) {
+            throw new InvalidArgumentException('Missing required parameter: at least one of [post_id, page_id, slug] must be provided'); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- JSON-RPC error payload, JSON-encoded on output, never rendered as HTML; escaping here would corrupt message bytes
         }
 
         // Get page by ID or slug
-        if (!empty($page_id)) {
+        if ($page_id !== null) {
             $page = get_post($page_id);
         } else {
             $page = get_page_by_path($slug, OBJECT, 'page');

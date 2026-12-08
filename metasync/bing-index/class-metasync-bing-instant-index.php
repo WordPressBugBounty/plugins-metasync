@@ -27,6 +27,36 @@ class Metasync_Bing_Instant_Index
 	const KEY_FILES_OPTION = 'metasync_indexnow_key_files';
 
 	/**
+	 * Root-file names that must never be claimed by an IndexNow key.
+	 *
+	 * These are well-known operator files served from the web root. A key
+	 * matching one of them would overwrite or shadow the real file
+	 * (ads.txt, robots.txt, llms.txt, ...) with the bare key word.
+	 * "llms-full", "security" and "changelog" clear the 8-character
+	 * minimum, so the length rule alone cannot keep them out.
+	 *
+	 * Defense-in-depth only: the 409 existing-file branch in
+	 * create_key_file() is the primary guard for files that already exist;
+	 * this list exists so a reserved NAME can never even be registered or
+	 * written on a site where the real file does not exist yet. It is not
+	 * meant to be exhaustive — new well-known names are cheap to add.
+	 *
+	 * @var string[]
+	 */
+	const RESERVED_ROOT_FILES = [
+		'robots',
+		'ads',
+		'app-ads',
+		'llms',
+		'llms-full',
+		'sellers',
+		'humans',
+		'security',
+		'changelog',
+		'crossdomain',
+	];
+
+	/**
 	 * Holds the default settings.
 	 *
 	 * @var array
@@ -83,7 +113,7 @@ class Metasync_Bing_Instant_Index
 	public static function register_virtual_key($key)
 	{
 		$key = sanitize_file_name($key);
-		if ($key === '') {
+		if (!self::is_valid_key($key)) {
 			return false;
 		}
 
@@ -122,7 +152,12 @@ class Metasync_Bing_Instant_Index
 			$keys[] = sanitize_file_name($settings['api_key']);
 		}
 
-		return array_values(array_unique(array_filter($keys)));
+		// Filter out anything that is not a valid key so legacy entries that
+		// predate validation (e.g. a stored "ads" from an earlier call) are
+		// never served at /{name}.txt.
+		$keys = array_filter($keys, [self::class, 'is_valid_key']);
+
+		return array_values(array_unique($keys));
 	}
 
 	/**
@@ -821,6 +856,44 @@ class Metasync_Bing_Instant_Index
 		// Hexadecimal keys (0-9, a-f, A-F) plus platform-provisioned
 		// "index-now-<uuid>" style tokens (hyphens/underscores allowed).
 		return (bool) preg_match('/^[A-Za-z0-9_-]{8,128}$/', $api_key);
+	}
+
+	/**
+	 * Validate a key that will own a root filename (the {key}.txt file).
+	 *
+	 * Stricter than validate_api_key_format(): besides the 8-128 character
+	 * [A-Za-z0-9_-] token shape, the name must not collide with a well-known
+	 * root file (ads.txt, robots.txt, llms.txt, ...). The REST createKeyFile
+	 * endpoint, register_virtual_key() and get_virtual_keys() all gate on
+	 * this, so a name like "ads" can never be written to, deleted from, or
+	 * virtually served at the site root.
+	 *
+	 * @param string $key The candidate key (already sanitize_file_name()'d by callers).
+	 * @return bool True when the key may own a root filename.
+	 */
+	public static function is_valid_key($key)
+	{
+		$key = (string) $key;
+
+		// Same token shape as the submission-path validator: 8-128 chars of
+		// letters, digits, hyphens, underscores. Short reserved words ("ads",
+		// "robots") fail here already; longer ones are caught below.
+		$length = strlen($key);
+		if ($length < 8 || $length > 128) {
+			return false;
+		}
+		if (!preg_match('/^[A-Za-z0-9_-]+$/', $key)) {
+			return false;
+		}
+
+		// Names that would claim a well-known operator file. Case-insensitive:
+		// sanitize_file_name() does not lowercase, and match_virtual_key_request()
+		// compares exactly, so a stored "ADS" must not slip through either.
+		if (in_array(strtolower($key), self::RESERVED_ROOT_FILES, true)) {
+			return false;
+		}
+
+		return true;
 	}
 
 	/**

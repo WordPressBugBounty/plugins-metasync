@@ -72,7 +72,7 @@ class MCP_Tool_Get_Robots_Txt extends MCP_Tool_Base {
     }
 
     public function get_description() {
-        return 'Get the current robots.txt content';
+        return 'Get the current robots.txt content and where it is served from (source: physical file, MetaSync virtual storage, or the generated default; file_exists means physical-or-virtual, physical_file_exists reports the file itself)';
     }
 
     public function get_input_schema() {
@@ -94,8 +94,11 @@ class MCP_Tool_Get_Robots_Txt extends MCP_Tool_Base {
 
         $robots_txt = Metasync_Robots_Txt::get_instance();
 
-        // Read robots.txt using plugin's method
-        $content = $robots_txt->read_robots_file();
+        // Report the content exactly as /robots.txt serves it: virtual
+        // content goes through the same disabled-sitemap-line strip the
+        // serving filter applies, so what the tool returns matches what
+        // crawlers fetch.
+        $content = $robots_txt->get_served_content();
 
         if (is_wp_error($content)) {
             throw new Exception($content->get_error_message()); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- JSON-RPC error payload, JSON-encoded on output, never rendered as HTML; escaping here would corrupt message bytes
@@ -103,7 +106,11 @@ class MCP_Tool_Get_Robots_Txt extends MCP_Tool_Base {
 
         return $this->success([
             'content' => $content,
+            // Backward-compatible name: true when a physical file OR MetaSync
+            // virtual content exists. physical_file_exists disambiguates.
             'file_exists' => $robots_txt->file_exists(),
+            'physical_file_exists' => $robots_txt->has_physical_file(),
+            'source' => $robots_txt->get_content_source(),
             'file_path' => ABSPATH . 'robots.txt',
             'url' => site_url('robots.txt'),
             'is_writable' => $robots_txt->is_writable()
@@ -371,12 +378,42 @@ class MCP_Tool_Exclude_From_Sitemap extends MCP_Tool_Base {
         $robots_value = $exclude ? 'noindex' : '';
         update_post_meta($post_id, '_metasync_robots_index', $robots_value);
 
+        // Noindex is stored under two keys, and the sitemap/llms.txt
+        // exclusion reads both: the scalar above and the classic Common
+        // Robots meta box array (metasync_common_robots). Re-including a
+        // post must clear the meta-box noindex too, or the post stays
+        // excluded from the sitemap while this tool reports success —
+        // the exact inversion this tool exists to perform.
+        if (!$exclude) {
+            $common = get_post_meta($post_id, 'metasync_common_robots', true);
+            if (is_array($common) && array_key_exists('noindex', $common)) {
+                unset($common['noindex']);
+                if (empty($common)) {
+                    delete_post_meta($post_id, 'metasync_common_robots');
+                } else {
+                    update_post_meta($post_id, 'metasync_common_robots', $common);
+                }
+            }
+        }
+
+        // Report the EFFECTIVE state read back from both keys, not the
+        // requested one, so the response can never claim an exclusion (or
+        // inclusion) the stored meta does not back up. The message rides the
+        // same verdict — echoing the request would let "Post included in
+        // sitemap" sit next to excluded_from_sitemap: true on the rare path
+        // where a noindex survives the clearing above.
+        $effective_noindex = get_post_meta($post_id, '_metasync_robots_index', true) === 'noindex';
+        if (!$effective_noindex) {
+            $common = get_post_meta($post_id, 'metasync_common_robots', true);
+            $effective_noindex = is_array($common) && !empty($common['noindex']);
+        }
+
         return $this->success([
             'post_id' => $post_id,
             'post_title' => $post->post_title,
-            'excluded_from_sitemap' => $exclude,
-            'robots_setting' => $robots_value ?: 'index'
-        ], $exclude ? 'Post excluded from sitemap' : 'Post included in sitemap');
+            'excluded_from_sitemap' => $effective_noindex,
+            'robots_setting' => $effective_noindex ? 'noindex' : 'index'
+        ], $effective_noindex ? 'Post excluded from sitemap' : 'Post included in sitemap');
     }
 }
 
@@ -605,7 +642,7 @@ class MCP_Tool_Parse_Robots_Txt extends MCP_Tool_Base {
     }
 
     public function get_description() {
-        return 'Parse robots.txt into structured format';
+        return 'Parse robots.txt into structured format (reads the served robots.txt: physical file or MetaSync virtual storage; response reports which via source)';
     }
 
     public function get_input_schema() {
@@ -620,19 +657,33 @@ class MCP_Tool_Parse_Robots_Txt extends MCP_Tool_Base {
         $this->validate_params($params);
         $this->require_capability('manage_options');
 
-        // Get current content
-        $robots_file = ABSPATH . 'robots.txt';
-        $exists = file_exists($robots_file);
+        // Load MetaSync Robots.txt class
+        if (!class_exists('Metasync_Robots_Txt')) {
+            require_once plugin_dir_path(dirname(dirname(__FILE__))) . 'robots-txt/class-metasync-robots-txt.php';
+        }
 
-        if (!$exists) {
+        $robots_txt = Metasync_Robots_Txt::get_instance();
+
+        // Read through the plugin's reader. On a virtual-mode site there is
+        // no physical robots.txt, so a raw file_exists() check here reported
+        // "does not exist" with empty rules while /robots.txt was serving
+        // the stored virtual content. exists now means physical-or-virtual,
+        // the same definition the get tool reports.
+        if (!$robots_txt->file_exists()) {
             return $this->success([
                 'exists' => false,
                 'parsed' => [],
+                'source' => 'none',
                 'message' => 'robots.txt file does not exist',
             ]);
         }
 
-        $content = file_get_contents($robots_file);
+        $content = $robots_txt->get_served_content();
+
+        if (is_wp_error($content)) {
+            throw new Exception($content->get_error_message()); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- JSON-RPC error payload, JSON-encoded on output, never rendered as HTML; escaping here would corrupt message bytes
+        }
+
         $lines = explode("\n", $content);
 
         $parsed = [];
@@ -686,6 +737,7 @@ class MCP_Tool_Parse_Robots_Txt extends MCP_Tool_Base {
 
         return $this->success([
             'exists' => true,
+            'source' => $robots_txt->get_content_source(),
             'raw_content' => $content,
             'parsed' => $parsed,
             'user_agents' => array_keys($parsed),
@@ -703,7 +755,7 @@ class MCP_Tool_Validate_Robots_Txt extends MCP_Tool_Base {
     }
 
     public function get_description() {
-        return 'Validate robots.txt syntax and check for common issues';
+        return 'Validate robots.txt syntax and check for common issues (validates the served robots.txt when no content is given: physical file or MetaSync virtual storage; response reports which via source)';
     }
 
     public function get_input_schema() {
@@ -712,7 +764,7 @@ class MCP_Tool_Validate_Robots_Txt extends MCP_Tool_Base {
             'properties' => [
                 'content' => [
                     'type' => 'string',
-                    'description' => 'robots.txt content to validate (optional, validates existing file if not provided)',
+                    'description' => 'robots.txt content to validate (optional, validates the served robots.txt if not provided)',
                 ],
             ],
         ];
@@ -723,19 +775,39 @@ class MCP_Tool_Validate_Robots_Txt extends MCP_Tool_Base {
         $this->require_capability('manage_options');
 
         // Get content to validate
+        $source = 'provided';
         if (isset($params['content'])) {
             $content = $params['content'];
         } else {
-            $robots_file = ABSPATH . 'robots.txt';
-            if (!file_exists($robots_file)) {
+            // Load MetaSync Robots.txt class
+            if (!class_exists('Metasync_Robots_Txt')) {
+                require_once plugin_dir_path(dirname(dirname(__FILE__))) . 'robots-txt/class-metasync-robots-txt.php';
+            }
+
+            $robots_txt = Metasync_Robots_Txt::get_instance();
+
+            // Read through the plugin's reader, matching the parse tool. On a
+            // virtual-mode site a raw file_exists() check reported "file does
+            // not exist" here while /robots.txt was serving stored rules —
+            // validation must run against the content that is actually
+            // served. exists means physical-or-virtual, like the get tool.
+            if (!$robots_txt->file_exists()) {
                 return $this->success([
                     'valid' => true,
                     'errors' => [],
                     'warnings' => [],
+                    'source' => 'none',
                     'message' => 'robots.txt file does not exist',
                 ]);
             }
-            $content = file_get_contents($robots_file);
+
+            $content = $robots_txt->get_served_content();
+
+            if (is_wp_error($content)) {
+                throw new Exception($content->get_error_message()); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- JSON-RPC error payload, JSON-encoded on output, never rendered as HTML; escaping here would corrupt message bytes
+            }
+
+            $source = $robots_txt->get_content_source();
         }
 
         $lines = explode("\n", $content);
@@ -794,6 +866,7 @@ class MCP_Tool_Validate_Robots_Txt extends MCP_Tool_Base {
             'errors' => $errors,
             'warnings' => $warnings,
             'line_count' => count($lines),
+            'source' => $source,
             'message' => $is_valid ? 'robots.txt is valid' : 'robots.txt has validation errors',
         ]);
     }

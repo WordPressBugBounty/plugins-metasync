@@ -872,6 +872,26 @@ class Metasync_Rest_Api
 			)
 		);
 
+		# OTTO Gateway zero-touch connect: completes the plugin's Search Atlas
+		# connection on behalf of OTTO's one-click installer. The installer holds
+		# the customer's WordPress Application Password (an administrator
+		# credential) and a one-time CA-issued token; it never sees the API key.
+		# The staged payload is redeemed and persisted through the exact paths
+		# the SSO popup uses, so storage and the immediate heartbeat behave
+		# identically for both entry points.
+		register_rest_route(
+			$this::namespace,
+			'otto_gateway_connect',
+			array(
+				array(
+					'methods' => 'POST',
+					'callback' => array($this, 'handle_otto_gateway_connect'),
+					'permission_callback' => array($this, 'otto_gateway_connect_permission_check')
+				),
+				'schema' => array($this, 'get_item_schema'),
+			)
+		);
+
 		# Support Token Authentication endpoint
 
 		$this->maybe_register_headless_seo_routes();
@@ -1150,6 +1170,7 @@ class Metasync_Rest_Api
 	{
 		try {
 			$payload = $this->headless_seo_payload($kind, $param);
+			$payload = $this->headless_seo_live_refresh($kind, $param, $payload);
 			$data = $payload instanceof Metasync_Headless_Seo_Data ? $payload->to_delivery_shape() : null;
 		} catch (Throwable $e) {
 			$this->log_headless_seo_failure($kind, $e);
@@ -1202,6 +1223,161 @@ class Metasync_Rest_Api
 		}
 
 		return null;
+	}
+
+	/**
+	 * Give one stored payload the request-driven refresh the GraphQL post and
+	 * term resolvers already get, before it is shaped for the response.
+	 *
+	 * Scope is decided by the payload, not the route: a home, posts-page or
+	 * blog-index payload backed by a static page carries the page's id in
+	 * object_id, so those routes gain the behaviour through the same check a
+	 * post route passes, while the storage-less variants — a posts-on-front
+	 * homepage, author archives, post-type archives — read live WordPress
+	 * state and pass through untouched whatever route asked.
+	 *
+	 * Every guard stays inside the job: the staleness fast-path returns before
+	 * any network when the stored values are fresh, and the rate limit,
+	 * per-object lock, circuit breaker and API backoff bound the rest. Only
+	 * OUTCOME_REFRESHED re-resolves; every other outcome serves the stored
+	 * payload, and which one it was is ours to know, not the caller's.
+	 *
+	 * @param string                          $kind    Which route asked.
+	 * @param mixed                           $param   Route argument.
+	 * @param Metasync_Headless_Seo_Data|null $payload Stored payload as resolved.
+	 * @return Metasync_Headless_Seo_Data|null The payload to serve.
+	 */
+	protected function headless_seo_live_refresh($kind, $param, $payload)
+	{
+		if (!$this->headless_live_refresh_available($payload)) {
+			return $payload;
+		}
+
+		$type = (string) $payload->get('object_type');
+		$id = (int) $payload->get('object_id');
+
+		if ($type === 'home' || $type === 'posts_page') {
+			# The root shapes' storage lives on the backing page, and the job
+			# addresses that page as a post — the same translation the GraphQL
+			# root fields make through answer('post', <page id>).
+			$type = 'post';
+		}
+
+		$taxonomy = $type === 'term' ? (string) $payload->get('object_sub_type') : null;
+		$started = microtime(true);
+
+		try {
+			$outcome = $this->headless_refresh_one($type, $id, $taxonomy);
+		} catch (Throwable $e) {
+			$this->log_headless_seo_failure('refresh:' . $kind, $e);
+
+			return $payload;
+		}
+
+		if ($outcome !== Metasync_Headless_Refresh_Job::OUTCOME_FRESH) {
+			# The same bookkeeping the GraphQL delivery keeps: every outcome
+			# that did work (or tried and failed) leaves a history row, so a
+			# REST-triggered refresh is as observable as a GraphQL-triggered
+			# one. FRESH skipped before any work, and is skipped here for the
+			# same reason — it would be a row per request on a healthy site.
+			$this->headless_record_refresh(
+				$type,
+				$id,
+				$outcome,
+				(int) round((microtime(true) - $started) * 1000)
+			);
+		}
+
+		if ($outcome !== Metasync_Headless_Refresh_Job::OUTCOME_REFRESHED) {
+			return $payload;
+		}
+
+		// The re-read below must see the write the refresh just made, so drop
+		// this object's per-request memo first — the same per-object
+		// invalidation the GraphQL transport performs before its re-read
+		// (Metasync_Headless_Graphql::refresh_then_publish()). Without it the
+		// response carries the payload resolved before the write.
+		Metasync_Headless_Seo_Surface::forget($type, $id);
+
+		$reread = $this->headless_seo_payload($kind, $param);
+
+		return $reread instanceof Metasync_Headless_Seo_Data ? $reread : $payload;
+	}
+
+	/**
+	 * Whether the request-driven refresh step may run for this payload.
+	 *
+	 * The class_exists leg covers the auto-update window between this file and
+	 * the job's, the same window the registration gate defends. The filter is
+	 * the REST transport's kill-switch, symmetric to the GraphQL class's
+	 * metasync_headless_graphql_live_refresh.
+	 *
+	 * @param mixed $payload
+	 * @return bool
+	 */
+	private function headless_live_refresh_available($payload)
+	{
+		if (!($payload instanceof Metasync_Headless_Seo_Data)
+			|| !class_exists('Metasync_Headless_Refresh_Job')) {
+			return false;
+		}
+
+		$type = (string) $payload->get('object_type');
+		$id = (int) $payload->get('object_id');
+
+		if (($type !== 'post' && $type !== 'term' && $type !== 'home' && $type !== 'posts_page') || $id <= 0) {
+			return false;
+		}
+
+		return (bool) apply_filters('metasync_headless_rest_live_refresh', true);
+	}
+
+	/**
+	 * Refresh one object, the single point where the REST transport calls the job.
+	 *
+	 * A seam for the same reason as the GraphQL class's refresh_one(): the
+	 * transport tests drive the trigger without a live OTTO round trip, and
+	 * the timeout matches that path's 2 seconds.
+	 *
+	 * @param string      $type     'post' or 'term'.
+	 * @param int         $id       WordPress object ID.
+	 * @param string|null $taxonomy Taxonomy name, terms only.
+	 * @return string One of the job's OUTCOME_* constants.
+	 */
+	protected function headless_refresh_one($type, $id, $taxonomy)
+	{
+		return Metasync_Headless_Refresh_Job::refresh_single_object($type, (int) $id, $taxonomy, 2);
+	}
+
+	/**
+	 * Record one REST-triggered refresh in the shared history table.
+	 *
+	 * A seam for the same reason as headless_refresh_one(): the transport
+	 * tests observe the row without a database, and the real call is
+	 * Throwable-safe by construction (the facade catches its own). The
+	 * class_exists leg covers the auto-update window between this file and
+	 * the history class's, the same window the availability gate defends.
+	 *
+	 * @param string $type       'post' or 'term'.
+	 * @param int    $id         WordPress object ID.
+	 * @param string $outcome    One of the job's OUTCOME_* constants.
+	 * @param int    $duration_ms Wall-clock duration of the refresh attempt.
+	 * @return void
+	 */
+	protected function headless_record_refresh($type, $id, $outcome, $duration_ms)
+	{
+		if (!class_exists('Metasync_Headless_Refresh_History')) {
+			return;
+		}
+
+		Metasync_Headless_Refresh_History::record(
+			$type,
+			(int) $id,
+			$outcome,
+			Metasync_Headless_Refresh_History::reason_for($outcome),
+			(int) $duration_ms,
+			1
+		);
 	}
 
 	/**
@@ -1479,8 +1655,213 @@ class Metasync_Rest_Api
 			'last_heartbeat_at' => $last_heartbeat_at,
 			'sso_completed_at' => $sso_completed_at,
 		);
-		
-		return rest_ensure_response($response_data);
+
+		$response = rest_ensure_response($response_data);
+
+		# Public unauthenticated GET: page caches and CDNs will happily serve a
+		# stale copy to OTTO's installer poll and pin a pre-connect state for the
+		# cache's whole TTL. Forbid intermediary storage so every poll reads live
+		# option state.
+		$response->header('Cache-Control', 'no-store');
+
+		return $response;
+	}
+
+	/**
+	 * Permission callback for the OTTO gateway zero-touch connect route.
+	 *
+	 * The gateway authenticates with the customer's WordPress Application
+	 * Password, which WordPress resolves to a real authenticated user before
+	 * any permission callback runs. Only administrators may bind the site to a
+	 * Search Atlas project — the same capability bar the wp-admin Connect page
+	 * enforces.
+	 *
+	 * The plugin's own rest_authorization_middleware is deliberately NOT used
+	 * here: it compares the Search Atlas plugin API key, a secret this site
+	 * does not have yet (the plugin is by definition not connected), so every
+	 * legitimate gateway call would 401.
+	 *
+	 * @param WP_REST_Request $request Current request.
+	 * @return true|WP_Error True when the caller may bind the site.
+	 */
+	public function otto_gateway_connect_permission_check($request = null)
+	{
+		if (!function_exists('current_user_can') || !current_user_can('manage_options')) {
+			return new WP_Error(
+				'metasync_gateway_connect_forbidden',
+				__('Only a WordPress administrator can connect this site to Search Atlas.', 'metasync'),
+				array('status' => 403)
+			);
+		}
+
+		return true;
+	}
+
+	/**
+	 * OTTO gateway zero-touch connect: exchange a one-time CA token for the
+	 * staged connect payload and persist it.
+	 *
+	 * Request body: { "token": "<one-time CA token>", "expected_uuid": "<optional OTTO project uuid>" }.
+	 *
+	 * State machine, in order:
+	 *  - configured + expected_uuid matches (or is absent) -> 200, idempotent,
+	 *    returns the otto_config_status shape; nothing is redeemed or written;
+	 *  - configured + different expected_uuid -> 409 already_configured with the
+	 *    existing uuid; nothing is redeemed or written (a second token would be
+	 *    wasted and the conflict belongs to the customer, not the installer);
+	 *  - otherwise -> redeem the token against the CA pull endpoint. A ready
+	 *    payload is validated by the same validator the push callback uses and
+	 *    stored via mark_searchatlas_nonce_used(), which fires the immediate
+	 *    heartbeat. Any non-ready answer is terminal (the CA row burns on first
+	 *    claim): 422 redeem_failed tells the installer to fall back to the
+	 *    manual "Finish in WordPress" step.
+	 *
+	 * A non-authenticated or non-admin caller never reaches this handler. A
+	 * best-effort in-flight guard below additionally narrows the window for
+	 * overlapping installer retries: it is a check-then-set on an option, not a
+	 * hard mutex, and it is released when the request ends - its job is to make
+	 * accidental double-fire the rare path, not to rate-limit a determined one
+	 * (the admin-capability requirement already bounds abuse).
+	 *
+	 * @param WP_REST_Request $request Current request.
+	 * @return WP_REST_Response|WP_Error
+	 */
+	public function handle_otto_gateway_connect($request)
+	{
+		$lock_option = 'metasync_gateway_connect_lock';
+		$locked_at = (int) get_option($lock_option, 0);
+		$lock_fresh = $locked_at > 0 && (time() - $locked_at) < 60;
+		if ($lock_fresh) {
+			return new WP_Error(
+				'metasync_gateway_connect_busy',
+				__('A connect attempt is already in progress. Try again in a minute.', 'metasync'),
+				array('status' => 429)
+			);
+		}
+		if ($locked_at > 0) {
+			update_option($lock_option, time());
+		} else {
+			add_option($lock_option, time(), '', false);
+		}
+
+		try {
+			$general = Metasync::get_option('general') ?? array();
+			$existing_key = !empty($general['searchatlas_api_key']);
+			$existing_uuid = isset($general['otto_pixel_uuid']) ? (string) $general['otto_pixel_uuid'] : '';
+
+			$body = $request->get_json_params();
+			$expected_uuid = isset($body['expected_uuid']) ? strtolower(trim((string) $body['expected_uuid'])) : '';
+
+			if ($existing_key && $existing_uuid !== '') {
+				if ($expected_uuid === '' || $expected_uuid === strtolower($existing_uuid)) {
+					# Already connected to this project: nothing to redeem. The
+					# 200 is idempotent so an installer retry after a lost
+					# response is harmless.
+					return $this->get_otto_config_status($request);
+				}
+				return new WP_Error(
+					'metasync_gateway_connect_already_configured',
+					__('This site is already connected to a different Search Atlas project.', 'metasync'),
+					array('status' => 409, 'otto_uuid' => $existing_uuid)
+				);
+			}
+
+			$token = isset($body['token']) ? (string) $body['token'] : '';
+			# CA mints urlsafe tokens; a tighter charset check here keeps
+			# header-injection-shaped junk from ever reaching wp_remote_*.
+			# The D modifier rejects a trailing newline ($ must match the very
+			# end of the string, not the last line).
+			if (!preg_match('/^[A-Za-z0-9\-_]{32,512}$/D', $token)) {
+				return new WP_Error(
+					'metasync_gateway_connect_bad_token',
+					__('The connect token is missing or malformed.', 'metasync'),
+					array('status' => 422)
+				);
+			}
+
+			$pull = Metasync_Connect_Manager::instance()->redeem_gateway_connect_token($token);
+			$pull_status = (is_array($pull) && isset($pull['status'])) ? $pull['status'] : '';
+			if ($pull_status !== 'ready') {
+				return new WP_Error(
+					'metasync_gateway_connect_redeem_failed',
+					__('The connect token could not be redeemed. Finish connecting in WordPress.', 'metasync'),
+					array('status' => 422)
+				);
+			}
+
+			$connect = isset($pull['connect']) && is_array($pull['connect']) ? $pull['connect'] : array();
+			$validated = $this->extract_and_validate_searchatlas_params($connect);
+			if (is_wp_error($validated)) {
+				return new WP_Error(
+					'metasync_gateway_connect_invalid_payload',
+					__('The staged connection payload failed validation.', 'metasync'),
+					array('status' => 422)
+				);
+			}
+
+			# The staged payload belongs to the project the installer named.
+			# CA binds them at mint time, but this is the single point where a
+			# staging bug could write another project's identity onto the site,
+			# so the route refuses the mismatch itself instead of trusting it.
+			if ($expected_uuid !== '' && strtolower((string) $validated['uuid']) !== $expected_uuid) {
+				return new WP_Error(
+					'metasync_gateway_connect_uuid_mismatch',
+					__('The staged connection payload belongs to a different project.', 'metasync'),
+					array('status' => 422)
+				);
+			}
+
+			# No wp-admin page has ever loaded on this site, so the auth token
+			# the immediate heartbeat signs itself with may not exist yet. The
+			# connect manager's ensure path would do the same; call the static
+			# primitives directly to keep this handler free of admin-page deps.
+			if (Metasync::get_plugin_auth_token() === '') {
+				Metasync::store_plugin_auth_token(wp_generate_password(32, false, false));
+			}
+
+			$stored = $this->mark_searchatlas_nonce_used(
+				$token,
+				$validated['api_key'],
+				$validated['uuid'],
+				$validated['status_code'],
+				$validated['is_whitelabel'],
+				$validated['whitelabel_domain'],
+				$validated['whitelabel_logo'],
+				$validated['whitelabel_company_name'],
+				$validated['whitelabel_otto']
+			);
+
+			if (!$stored) {
+				return new WP_Error(
+					'metasync_gateway_connect_store_failed',
+					__('The connection payload could not be stored.', 'metasync'),
+					array('status' => 500)
+				);
+			}
+
+			# The shared storage helper reports success even when the options
+			# write failed (it only logs), and this redeem is single-shot: the
+			# CA row is already burned. Confirm the key really landed before
+			# telling the installer this site is configured, so a silent write
+			# failure surfaces as a 500 and falls back to the manual step
+			# instead of installing a "configured" site with no credentials.
+			$general_after = Metasync::get_option('general') ?? array();
+			# Both halves must land: a partial site (key set, uuid empty) enters
+			# this redeem to be COMPLETED, so verifying only the key would let a
+			# silent uuid write failure answer 200 while the site stays
+			# plugin_active_sso_partial.
+			if (empty($general_after['searchatlas_api_key']) || empty($general_after['otto_pixel_uuid'])) {
+				return new WP_Error(
+					'metasync_gateway_connect_store_failed',
+					__('The connection payload could not be stored.', 'metasync'),
+					array('status' => 500)
+				);
+			}
+
+			return $this->get_otto_config_status($request);
+		} finally {
+			delete_option($lock_option);
+		}
 	}
 
 	/**
@@ -1902,18 +2283,21 @@ class Metasync_Rest_Api
 	 * Limit what a create call may change on a post it only matched by title.
 	 *
 	 * A title match is a guess, so it must never take a page offline or move
-	 * its URL. A post that is live keeps its status and slug. A post that has
-	 * never been published may be published, and may take the requested slug
-	 * because nothing links to it yet.
+	 * its URL. A post that is live keeps its status, slug and parent. A post
+	 * that has never been published may be published, and may take the
+	 * requested slug because nothing links to it yet.
 	 *
 	 * @param array  $post_args       Arguments about to be passed to wp_update_post()
 	 * @param string $existing_status Current status of the matched post
-	 * @return array Arguments with any unsafe status/slug change removed
+	 * @return array Arguments with any unsafe status/slug/parent change removed
 	 */
 	private function protect_title_matched_post(array $post_args, $existing_status)
 	{
 		if (!in_array($existing_status, array('draft', 'pending'), true)) {
-			unset($post_args['post_status'], $post_args['post_name']);
+			# Reparenting rewrites a live page's URL (/parent/child/ -> /child/),
+			# so a live post keeps its parent for the same reason it keeps its
+			# slug: the title match is only a guess about identity.
+			unset($post_args['post_status'], $post_args['post_name'], $post_args['post_parent']);
 			return $post_args;
 		}
 
@@ -2321,6 +2705,26 @@ class Metasync_Rest_Api
 				$post_id = $getPostID_byURL;
 				$update_post = $new_post;
 				$update_post['ID'] = $post_id;
+				# $new_post is built for an INSERT: fields the payload omitted
+				# are filled with insert defaults (root parent, random author,
+				# open comments, empty excerpt). Applying them to a post that
+				# already exists would move a wp-admin-nested page back to the
+				# root, reassign its byline to a random author-role user and
+				# reopen comments on a routine platform re-send. Drop every
+				# defaulted field the payload did not explicitly send; fields
+				# the platform did send are legitimate corrections and stay.
+				if (empty($item['post_author'])) {
+					unset($update_post['post_author']);
+				}
+				if (!isset($item['comment_status'])) {
+					unset($update_post['comment_status']);
+				}
+				if (!isset($item['post_parent'])) {
+					unset($update_post['post_parent']);
+				}
+				if (!isset($item['meta_description'])) {
+					unset($update_post['post_excerpt']);
+				}
 				# A title match is a guess about identity: never take a live
 				# post offline or move its URL. A path match identified OUR OWN
 				# post by its exact slug, so the platform may legitimately
@@ -2361,6 +2765,18 @@ class Metasync_Rest_Api
 				// Report what was actually saved, not what was requested.
 				$new_post['post_status'] = get_post_status($post_id);
 				$permalink = get_permalink($post_id);
+
+				# Fields the payload omitted were NOT written, so the insert
+				# defaults still sitting in $new_post (root parent, random
+				# pool author, open comments, empty excerpt) misreport the
+				# stored post. Echo the post that is actually on disk.
+				$saved_post = get_post($post_id);
+				if ($saved_post) {
+					$new_post['post_author'] = (string) $saved_post->post_author;
+					$new_post['post_excerpt'] = (string) $saved_post->post_excerpt;
+					$new_post['comment_status'] = (string) $saved_post->comment_status;
+					$new_post['post_parent'] = (int) $saved_post->post_parent;
+				}
 
 				# Same honesty as the insert path: if WP had to uniquify the
 				# requested slug, or protection kept the old slug on a live
@@ -4945,6 +5361,15 @@ class Metasync_Rest_Api
 				'code' => 'missing_key'
 			), 400);
 		}
+
+		# A non-scalar key (JSON array, nested object) would reach
+		# sanitize_file_name() as an array and fatal with a TypeError.
+		if (!is_string($key_value)) {
+			return new WP_REST_Response(array(
+				'error' => 'Key parameter must be a string',
+				'code' => 'invalid_key'
+			), 400);
+		}
 		
 		# Use the found key value
 		$data['key'] = $key_value;
@@ -4974,16 +5399,31 @@ class Metasync_Rest_Api
 			), 400);
 		}
 
-		# Register the key for virtual serving via template_redirect as a
-		# FALLBACK for read-only web roots and hosts that 403 direct static .txt.
+		# Load the IndexNow key validator/serving helper. The key format check
+		# below must run BEFORE any file write or virtual-key registration so
+		# a name like "ads" or "robots" can never touch the operator's real
+		# ads.txt / robots.txt.
 		if (!class_exists('Metasync_Bing_Instant_Index')) {
 			$bing_file = plugin_dir_path(dirname(__FILE__)) . 'bing-index/class-metasync-bing-instant-index.php';
 			if (file_exists($bing_file)) {
 				require_once $bing_file;
 			}
 		}
-		if (class_exists('Metasync_Bing_Instant_Index')) {
-			Metasync_Bing_Instant_Index::register_virtual_key($safe_key);
+		if (!class_exists('Metasync_Bing_Instant_Index')) {
+			# Fail closed: without the validator we cannot prove the key is safe.
+			return new WP_REST_Response(array(
+				'error' => 'Key validator unavailable',
+				'code' => 'validator_unavailable'
+			), 500);
+		}
+
+		# Only real IndexNow keys (8-128 chars of letters/digits/hyphens/
+		# underscores, not a reserved root-file name) may own a {key}.txt.
+		if (!Metasync_Bing_Instant_Index::is_valid_key($safe_key)) {
+			return new WP_REST_Response(array(
+				'error' => 'Invalid key provided: must be 8-128 characters (letters, digits, hyphens, underscores) and not a reserved file name',
+				'code' => 'invalid_key'
+			), 400);
 		}
 
 		# Decide how {key}.txt is served, then confirm it end-to-end.
@@ -4996,19 +5436,58 @@ class Metasync_Rest_Api
 		#    shadows the PHP route, so the key must be served virtually via
 		#    template_redirect (no physical file present).
 		#
-		# Strategy: write the physical file when the root is writable, then probe
-		# it. Keep it only on a clean 200-with-matching-body; on 403/404/wrong body
-		# delete it so it stops shadowing the virtual route and let WordPress serve
-		# the key from PHP instead.
+		# Strategy: write the physical file when the root is writable and the
+		# file does not already exist, then probe it. Keep it only on a clean
+		# 200-with-matching-body; on 403/404/wrong body delete it (only when
+		# this request created it, or an earlier request of this endpoint did
+		# — see the ownership check below) so it stops shadowing the virtual
+		# route and let WordPress serve the key from PHP instead. A
+		# pre-existing file is never overwritten; when it already holds the
+		# key the request re-probes (self-heal) but never deletes a file this
+		# endpoint did not write, and when it holds anything else the request
+		# is refused (409) — an operator's ads.txt/robots.txt must survive a
+		# mis-keyed or replayed call intact.
 		$serving = 'virtual';
+		$created = false;
+		$owned_preexisting = false;
+
+		if (file_exists($file_path)) {
+			# Tolerate a UTF-8 BOM: a key file an operator edited and saved
+			# with one still holds the same key, not a conflict.
+			$existing = trim((string) preg_replace('/^\xEF\xBB\xBF/', '', (string) @file_get_contents($file_path)));
+			if ($existing !== $safe_key) {
+				# A different file already lives at {key}.txt — refuse rather
+				# than clobber it, and register nothing.
+				return new WP_REST_Response(array(
+					'error' => 'A different file already exists at this path',
+					'code' => 'file_exists'
+				), 409);
+			}
+			# Matching pre-existing file. When metasync_indexnow_serving
+			# records THIS key as physically served, the file was written by
+			# this endpoint on an earlier call, so the re-probe below may
+			# also delete it (host started blocking static .txt since the
+			# first verification — fall back to virtual). A matching file
+			# with no such record was put there by someone else: probe or
+			# not, it is never deleted; the file keeps being served as-is.
+			$prior = get_option('metasync_indexnow_serving', array());
+			$owned_preexisting = is_array($prior)
+				&& isset($prior['key'], $prior['strategy'])
+				&& $prior['key'] === $safe_key
+				&& $prior['strategy'] === 'physical';
+			$serving = 'physical';
+		} elseif (wp_is_writable($wp_root) && false !== @file_put_contents($file_path, $safe_key)) {
+			$created = true;
+		}
 
 		# ABSPATH is intentional and verified: the Bing site-verification key
 		# must be served from the site's web root exactly as Bing fetches it
-		# (/{key}.txt). $safe_key is basename()+sanitize_file_name()'d and the
-		# realpath check above confines $file_path to the root, so this cannot
-		# escape it. Plugin Check's ABSPATHDetected warning is a false
-		# positive — a verification file cannot live in the uploads directory.
-		if (wp_is_writable($wp_root) && @file_put_contents($file_path, $safe_key) !== false) {
+		# (/{key}.txt). $safe_key is basename()+sanitize_file_name()'d, confined
+		# by the realpath check above, and validated by is_valid_key(), so this
+		# cannot escape the root or claim a reserved file. Plugin Check's
+		# ABSPATHDetected warning is a false positive — a verification file
+		# cannot live in the uploads directory.
+		if ($created || $owned_preexisting) {
 			# Cache-buster avoids a stale 404 cached by a CDN/nginx for this path.
 			$probe = wp_remote_get(
 				home_url('/' . $safe_key . '.txt?_msverify=' . time()),
@@ -5020,15 +5499,25 @@ class Metasync_Rest_Api
 			if ($code === 200 && $body === $safe_key) {
 				$serving = 'physical';
 			} else {
-				# 403 / 404 / wrong body — a present file shadows the virtual route,
-				# so remove it and let WordPress serve the key instead.
+				# 403 / 404 / wrong body — the file shadows the virtual
+				# route, so remove it and let WordPress serve the key
+				# instead. Runs only for a file this request wrote ($created)
+				# or one this endpoint verified on an earlier call
+				# ($owned_preexisting); never deletes a foreign file.
 				@wp_delete_file($file_path);
 				$serving = 'virtual';
 			}
 		}
 
-		# Persist the winning strategy per key so activation stays deterministic
-		# and we can tell when a rotated key needs re-probing.
+		# Register the key for virtual serving via template_redirect as a
+		# FALLBACK for read-only web roots and hosts that 403 direct static .txt.
+		Metasync_Bing_Instant_Index::register_virtual_key($safe_key);
+
+		# Record the last published key and its serving strategy. Read back
+		# by the ownership check above so a later re-send can tell a file
+		# this endpoint verified (safe to remove on a failed re-probe) from
+		# an operator-placed one (never removed). Single-slot by design:
+		# only the newest key is actionable.
 		update_option('metasync_indexnow_serving', array(
 			'key'      => $safe_key,
 			'strategy' => $serving,

@@ -648,6 +648,26 @@ class Metasync
 		if ( ! get_option( 'metasync_otto_crawldata_removed' ) ) {
 			$this->loader->add_action('init', $this, 'maybe_delete_legacy_otto_crawl_data');
 		}
+
+		// One-time upgrade: sweep legacy LPS import folders. The LPS ZIP import
+		// gate only runs at import time, so files an older build let through
+		// (an imported .php8) keep being served after the update until they are
+		// physically removed; older folders also carry the pre-widening
+		// hardening .htaccess. Flag is autoloaded for the same reason as above.
+		if ( ! get_option( 'metasync_lps_import_sweep_done' ) ) {
+			$this->loader->add_action('init', $this, 'maybe_sweep_legacy_lps_imports');
+		}
+
+		// One-time upgrade: drop robots.txt `Sitemap:` lines for News/Video
+		// sitemaps that were disabled before the settings-save hooks existed.
+		// The disable-time cleanup is event-driven and only observes option
+		// writes made after that fix, so installs that already carry a stale
+		// line keep advertising a sitemap that no longer serves until this
+		// reconcile runs. Removal is idempotent and goes through the normal
+		// backup-writing robots.txt path.
+		if ( ! get_option( 'metasync_robots_news_video_sweep_done' ) ) {
+			$this->loader->add_action('init', $this, 'maybe_sweep_stale_news_video_robots_lines');
+		}
 	}
 
 	/**
@@ -707,6 +727,71 @@ class Metasync
 		// the row is dead weight whether or not Otto is configured, and
 		// delete_option() on an absent row is a cheap no-op.
 		delete_option( 'metasync_otto_crawldata' );
+		update_option( $done_key, true );
+	}
+
+	/**
+	 * One-time upgrade routine: sweep previously imported LPS bundle folders.
+	 *
+	 * The LPS ZIP import validates entry names only at import time. Files that
+	 * slipped past an older build's weaker gate (an imported .php8, .user.ini,
+	 * …) keep living in uploads/metasync-pages/ and keep being served until
+	 * they are physically removed, and folders imported by older builds carry
+	 * the pre-widening hardening .htaccess. Metasync_Custom_Pages_API::
+	 * sweep_legacy_lps_imports() deletes only files whose names carry an
+	 * executable/script/server-config extension (the legacy blocklist's own
+	 * target class — never the media/readme assets that gate legitimately
+	 * imported) and rewrites the widened .htaccess into every bundle folder.
+	 *
+	 * The done-flag is set BEFORE the sweep runs (two concurrent first requests
+	 * must not both walk the uploads tree) and CLEARED again when the sweep
+	 * reports a failure (uploads dir unreadable, a deletion refused, an
+	 * .htaccess write refused), so the next request retries. A hard PHP fatal
+	 * mid-walk still leaves the flag set — the sweep is idempotent, and a
+	 * site admin can re-run it by deleting the option row.
+	 */
+	public function maybe_sweep_legacy_lps_imports() {
+		$done_key = 'metasync_lps_import_sweep_done';
+		if ( get_option( $done_key ) ) {
+			return;
+		}
+		update_option( $done_key, true );
+
+		if ( ! class_exists( 'Metasync_Custom_Pages_API' ) ) {
+			require_once plugin_dir_path( dirname( __FILE__ ) ) . 'custom-pages/class-metasync-custom-pages-api.php';
+		}
+		if ( ! Metasync_Custom_Pages_API::sweep_legacy_lps_imports() ) {
+			delete_option( $done_key );
+		}
+	}
+
+	/**
+	 * One-time upgrade routine: remove robots.txt `Sitemap:` lines for the
+	 * News and Video sitemaps when their stored settings say they are disabled.
+	 *
+	 * Sites that disabled those sitemaps before the option hooks shipped keep
+	 * a stale `Sitemap:` line pointing at a sitemap that no longer serves:
+	 * the disable-time cleanup only observes option writes made after that
+	 * fix, so the pre-existing state has to be reconciled once from the
+	 * stored settings. The sweep reuses the option-hook handlers, so it drops
+	 * exactly the line of a disabled/absent sitemap and leaves an enabled one
+	 * in place; it cannot diverge from what a fresh settings save would do.
+	 *
+	 * Runs once on 'init' and sets a flag so it never runs again. The flag is
+	 * autoloaded for the same reason as the Otto routine above: the
+	 * registration guard reads it on every request.
+	 */
+	public function maybe_sweep_stale_news_video_robots_lines() {
+		$done_key = 'metasync_robots_news_video_sweep_done';
+		if ( get_option( $done_key ) ) {
+			return;
+		}
+
+		if ( ! class_exists( 'Metasync_Sitemap_Generator' ) ) {
+			require_once plugin_dir_path( dirname( __FILE__ ) ) . 'sitemap/class-metasync-sitemap-generator.php';
+		}
+		$sitemap = new Metasync_Sitemap_Generator();
+		$sitemap->sweep_stale_news_video_robots_lines();
 		update_option( $done_key, true );
 	}
 
@@ -2036,6 +2121,55 @@ class Metasync
 	{
 		// Delegate to admin class method
 		return Metasync_Admin::get_active_jwt_token($force_refresh);
+	}
+
+	/**
+	 * Check whether an installed version is a minor version or more behind
+	 * the advertised one.
+	 *
+	 * Used by the admin update banner and the Site Health status test to
+	 * decide when an outdated install warrants escalation beyond the
+	 * plugin's own screens. Patch-only gaps (e.g. 2.7.6 vs 2.7.9) do not
+	 * count; a differing major or minor segment does. Self-contained: an
+	 * install that is not actually BEHIND the advertised version (e.g.
+	 * running a newer prerelease) never escalates.
+	 *
+	 * @param string $installed Installed version, e.g. '2.6.22'.
+	 * @param string $latest    Advertised version, e.g. '2.7.9'. Prerelease
+	 *                          suffixes (e.g. '-beta1') are tolerated.
+	 * @return bool True when the install is behind AND the major or minor
+	 *              segment differs and the advertised version parsed to a
+	 *              real release.
+	 */
+	public static function is_version_minor_or_more_behind($installed, $latest)
+	{
+		$parse_version = static function ($version) {
+			if (!is_string($version) || trim($version) === '') {
+				return array(0, 0);
+			}
+			// Compare by release segments only, so prerelease/build suffixes
+			// such as "-beta1" cannot flip the verdict.
+			if (!preg_match('/^(\d+)\.(\d+)/', trim($version), $matches)) {
+				return array(0, 0);
+			}
+			return array((int) $matches[1], (int) $matches[2]);
+		};
+
+		if (!version_compare($installed, $latest, '<')) {
+			// Only "behind" counts; an install at or ahead of the advertised
+			// version is never escalated, whatever the segments say.
+			return false;
+		}
+
+		list($installed_major, $installed_minor) = $parse_version($installed);
+		list($latest_major, $latest_minor) = $parse_version($latest);
+
+		if ($latest_major === 0 && $latest_minor === 0) {
+			// Unparseable advertised version: never escalate on garbage.
+			return false;
+		}
+
+		return $installed_major !== $latest_major || $installed_minor !== $latest_minor;
 	}
 
 	/**

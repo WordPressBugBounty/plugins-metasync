@@ -247,6 +247,12 @@ class Metasync_Sitemap_Video
                     continue;
                 }
 
+                // Password-protected posts are gated by a password form for
+                // visitors and must not be advertised to crawlers.
+                if (!empty($post->post_password)) {
+                    continue;
+                }
+
                 $permalink = get_permalink($post->ID);
                 $loc_url = $permalink;
                 if ($video_headless) {
@@ -414,28 +420,24 @@ class Metasync_Sitemap_Video
     /**
      * Resolve which of the given post IDs are marked noindex.
      *
-     * Mirrors the main sitemap generator's batch check: the robots metabox
-     * stores metasync_common_robots as a serialized array, and a post is
-     * noindex when that array contains 'noindex' => 'noindex'. One query per
-     * batch instead of a get_post_meta() call per post.
+     * Delegates to the main sitemap generator's shared batch check, which
+     * honors BOTH per-post noindex storage forms — the serialized
+     * metasync_common_robots array ('noindex' => 'noindex', classic robots
+     * meta box) and the _metasync_robots_index scalar ('noindex', SEO
+     * sidebar / MCP exclude tool) — so the video sitemap can never disagree
+     * with the main sitemap on what "noindex" means. One query per batch
+     * instead of a get_post_meta() call per post.
      *
      * @param int[] $post_ids Post IDs to inspect.
      * @return int[] IDs that are noindex.
      */
     private function get_noindex_post_ids($post_ids)
     {
-        global $wpdb;
-
-        if (empty($post_ids)) {
-            return [];
+        if (!class_exists('Metasync_Sitemap_Generator')) {
+            require_once dirname(__FILE__) . '/class-metasync-sitemap-generator.php';
         }
 
-        return array_map('intval', (array) $wpdb->get_col( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- sitemap build read — output is transient-cached with lifecycle bust hooks
-            $wpdb->prepare(
-                'SELECT post_id FROM ' . $wpdb->postmeta . " WHERE meta_key = 'metasync_common_robots' AND post_id IN (" . implode(',', array_fill(0, count($post_ids), '%d')) . ') AND meta_value LIKE %s',
-                array_merge($post_ids, ['%"noindex";s:7:"noindex"%'])
-            )
-        ));
+        return Metasync_Sitemap_Generator::get_noindex_post_ids($post_ids);
     }
 
     /**

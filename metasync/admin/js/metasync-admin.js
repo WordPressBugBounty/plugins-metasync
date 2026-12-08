@@ -2754,6 +2754,14 @@
 				try {
 					var response = JSON.parse(xhr.responseText);
 					if (response.success) {
+						// Partial save guard: when the server reports whitelabel_errors
+						// the submitted (rejected) values are NOT what is stored, so the
+						// unsaved-changes protection must stay armed and the baseline
+						// serialization must not absorb the rejected DOM values.
+						var rejectedValues = response.data && response.data.whitelabel_errors;
+						if (rejectedValues && Object.keys(rejectedValues).length > 0) {
+							return;
+						}
 						hasUnsavedChanges = false;
 						updateUnsavedChangesIndicator();
 						// Update initial form data after successful save
@@ -2834,12 +2842,55 @@
 					data: formData,
 					success: function (response) {
 						if (response.success) {
+							// Partial save: the server kept rejected values (for example an
+							// incomplete Restricted access-control selection) and reported
+							// them in whitelabel_errors. Show the same warning the regular
+							// form submit shows, and do not claim the save fully succeeded
+							// or reload the page (reloading would wipe the rejected values
+							// the user still sees in the form).
+							const wlErrors = response.data && response.data.whitelabel_errors;
+							if (wlErrors && Object.keys(wlErrors).length > 0) {
+								var $warnNotice = $('<div>').addClass('notice notice-warning metasync-error-wrap');
+								var $warnList = $('<ul>');
+								Object.keys(wlErrors).forEach(function (fieldKey) {
+									$warnList.append($('<li>').text(wlErrors[fieldKey]));
+								});
+								// API-key feedback must survive this branch too: the server
+								// can accept a new key in the same request that rejects a
+								// white-label value, and silently dropping the connection
+								// outcome (notice + header status) would regress the
+								// non-rejection path. The reload is still skipped on purpose.
+								if (response.data.api_key_validated === true) {
+									$warnList.append($('<li>').text('API key verified & connected.'));
+									updateHeaderStatus(true, 'Synced', getPluginName() + ' connected');
+								} else if (response.data.api_key_validated === false) {
+									$warnList.append($('<li>').text(response.data.warning || 'The API key could not be verified. Your other settings were saved.'));
+								} else if (response.data.api_key_removed === true) {
+									$warnList.append($('<li>').text(response.data.warning || 'The API key has been removed.'));
+									updateHeaderStatus(false, 'Disconnected', getPluginName() + ' disconnected');
+								} else if (response.data.warning) {
+									$warnList.append($('<li>').text(response.data.warning));
+								}
+								$warnNotice.append($('<p>').text('Settings saved, but some values were not applied:'));
+								$warnNotice.append($warnList);
+								$('.metasync-save-notice, .metasync-error-wrap, .metasync-ajax-error').remove();
+								$('#metaSyncGeneralSetting').before($warnNotice);
+								$('html, body').animate({ scrollTop: 0 }, 'slow');
+								// The rejected values are still pending in the form, so the
+								// unsaved-changes cue must come back (saveChanges removed it
+								// when the request started) and stay armed.
+								updateUnsavedChangesIndicator();
+								isSaving = false;
+								return;
+							}
+
 							// Clear unsaved changes flag
 							hasUnsavedChanges = false;
 							updateUnsavedChangesIndicator();
 
-							// Clear any previous save notices (success, error, or warning)
-							$('.metasync-save-notice').remove();
+							// Clear any previous save notices (success, error, or warning),
+							// including a rejection warning left by an earlier partial save.
+							$('.metasync-save-notice, .metasync-error-wrap, .metasync-ajax-error').remove();
 
 							// Show temporary success indication in plugin area
 							var noticeType, noticeMessage, noAutoDismiss = false;
@@ -2939,10 +2990,14 @@
 
 							// Scroll to the error message for better visibility
 							$('html, body').animate({ scrollTop: 0 }, 'slow');
-							
+
+							// Fade out only THIS error notice: re-querying the shared
+							// .metasync-error-wrap class would also remove a persistent
+							// rejection warning inserted by a later partial save.
+							var $fadeOutNotice = $errorNotice;
 							setTimeout(function () {
-								$('.metasync-error-wrap').fadeOut(300, function () {
-									$(this).remove(); 
+								$fadeOutNotice.fadeOut(300, function () {
+									$(this).remove();
 								});
 							}, 5000);
 						}

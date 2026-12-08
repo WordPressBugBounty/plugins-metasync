@@ -1940,7 +1940,16 @@ echo $breadcrumbs-&gt;render_breadcrumb_html();</pre><span class="metasync-copy-
         $page_slug = Metasync_Admin::$page_slug . '_local-seo';
         ?>
         <?php $this->admin->render_layout_open('Local Business', 'local_business', 'Configure local business information for better local SEO.'); ?>
-            
+
+            <?php
+            /*
+             * options.php redirects back here after the native (no-JavaScript)
+             * settings submit. Scoped to metasync_messages so the opening-hours
+             * format warning prints without the generic "Settings saved."
+             * notice, matching the main settings page.
+             */
+            settings_errors('metasync_messages');
+            ?>
             <form method="post" action="options.php">
                 <div class="dashboard-card">
                     <h2>🏢 Local Business Configuration<?php Metasync::render_tooltip_icon('local_business_section', 'Fill in your business name, address, phone, hours, and category so search engines can show your business in local results and map listings. This generates LocalBusiness schema behind the scenes. Use your exact, consistent NAP (name/address/phone) details.'); ?></h2>
