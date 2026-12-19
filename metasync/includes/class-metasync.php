@@ -624,6 +624,15 @@ class Metasync
 		// cron loads. The hook name matches the uninstall cron sweep exactly.
 		add_action('metasync_bing_indexnow_submit_event', array('Metasync_Bing_Instant_Index', 'run_scheduled_submit'), 10, 1);
 
+		// Scheduled Google Index submissions, deferred from save_post for the
+		// same reason: the OAuth token and publish round-trips are blocking
+		// 30-second-timeout HTTP calls. The class file is required here — not
+		// lazily via the init callback — so the static cron callback is
+		// resolvable on whichever load path fires the event. The hook name
+		// matches the uninstall cron sweep exactly.
+		require_once plugin_dir_path(dirname(__FILE__)) . 'google-index/class-google-index-direct.php';
+		add_action('metasync_google_index_submit_event', array('Google_Index_Direct', 'run_scheduled_submit'), 10, 1);
+
 		// Construct the robots.txt manager on the public load path so its
 		// `robots_txt` filter is registered before a plain GET /robots.txt is
 		// served. The filter is attached in the singleton's constructor, and
@@ -632,19 +641,14 @@ class Metasync
 		require_once plugin_dir_path(dirname(__FILE__)) . 'robots-txt/class-metasync-robots-txt.php';
 		Metasync_Robots_Txt::get_instance();
 
-		// One-time upgrade: regenerate sitemap to remove any Beaver Builder template entries
-		if ( ! get_option( 'metasync_sitemap_bb_exclusion_applied' ) ) {
-			$this->loader->add_action('init', $this, 'maybe_regenerate_sitemap_after_upgrade');
-		}
-
 		// One-time upgrade: delete the legacy Otto crawl-data option. Nothing
 		// reads or writes it anymore (the webhook and SEO sync job stopped
 		// persisting crawl data), and on sites where OTTO crawled many URLs
 		// the row could grow to megabytes while being autoloaded on every
 		// request before WordPress 6.6. The guard below runs on every request,
-		// so the flag must be autoloaded (like the sitemap flag above): a
-		// boolean true costs ~2 bytes inside the alloptions query WordPress
-		// already always runs, keeping the steady-state cost a cache hit.
+		// so the flag must be autoloaded: a boolean true costs ~2 bytes inside
+		// the alloptions query WordPress already always runs, keeping the
+		// steady-state cost a cache hit.
 		if ( ! get_option( 'metasync_otto_crawldata_removed' ) ) {
 			$this->loader->add_action('init', $this, 'maybe_delete_legacy_otto_crawl_data');
 		}
@@ -668,34 +672,6 @@ class Metasync
 		if ( ! get_option( 'metasync_robots_news_video_sweep_done' ) ) {
 			$this->loader->add_action('init', $this, 'maybe_sweep_stale_news_video_robots_lines');
 		}
-	}
-
-	/**
-	 * One-time upgrade routine: regenerate the XML sitemap so that Beaver Builder
-	 * template post types (fl-builder-template, fl-theme-layout) that were already
-	 * present in previously-generated sitemaps are purged.
-	 *
-	 * Runs once on 'init' and sets a flag so it never runs again.
-	 *
-	 * @since 1.0.0
-	 */
-	public function maybe_regenerate_sitemap_after_upgrade() {
-		$done_key = 'metasync_sitemap_bb_exclusion_applied';
-		if ( get_option( $done_key ) ) {
-			return;
-		}
-
-		// Only regenerate if the custom sitemap feature is actually in use.
-		if ( get_option( 'metasync_sitemap_auto_update', false ) || file_exists( ABSPATH . 'sitemap_index.xml' ) ) {
-			if ( ! class_exists( 'Metasync_Sitemap_Generator' ) ) {
-				require_once plugin_dir_path( dirname( __FILE__ ) ) . 'sitemap/class-metasync-sitemap-generator.php';
-			}
-			$sitemap = new Metasync_Sitemap_Generator();
-			$sitemap->generate_sitemap();
-			update_option( $done_key, true );
-		}
-		// If sitemap is not in use, don't set the flag — retry on next load
-		// so that enabling sitemaps later will still clean up BB templates.
 	}
 
 	/**

@@ -63,6 +63,11 @@ class MCP_Tool_Instant_Index_Update extends MCP_Tool_Base {
             throw new Exception('Google Instant Index API is not configured. Please add your service account JSON in settings.');
         }
 
+        // An MCP instant-indexing call is a deliberate action: drop the
+        // token-failure negative cache so one real attempt is always made,
+        // instead of failing fast on a background auto-submit's recent failure.
+        google_index_direct()->clear_token_failure_cache();
+
         $result = google_index_direct()->index_url($url, 'update');
 
         if (!empty($result['success'])) {
@@ -126,6 +131,11 @@ class MCP_Tool_Instant_Index_Delete extends MCP_Tool_Base {
             throw new Exception('Google Instant Index API is not configured. Please add your service account JSON in settings.');
         }
 
+        // An MCP instant-indexing call is a deliberate action: drop the
+        // token-failure negative cache so one real attempt is always made,
+        // instead of failing fast on a background auto-submit's recent failure.
+        google_index_direct()->clear_token_failure_cache();
+
         $result = google_index_direct()->index_url($url, 'delete');
 
         if (!empty($result['success'])) {
@@ -188,6 +198,11 @@ class MCP_Tool_Instant_Index_Status extends MCP_Tool_Base {
         if (isset($service_info['error'])) {
             throw new Exception('Google Instant Index API is not configured. Please add your service account JSON in settings.');
         }
+
+        // An MCP instant-indexing call is a deliberate action: drop the
+        // token-failure negative cache so one real attempt is always made,
+        // instead of failing fast on a background auto-submit's recent failure.
+        google_index_direct()->clear_token_failure_cache();
 
         $result = google_index_direct()->get_url_status($url);
 
@@ -262,6 +277,11 @@ class MCP_Tool_Instant_Index_Bulk_Update extends MCP_Tool_Base {
         if (isset($service_info['error'])) {
             throw new Exception('Google Instant Index API is not configured. Please add your service account JSON in settings.');
         }
+
+        // An MCP instant-indexing call is a deliberate action: drop the
+        // token-failure negative cache so one real attempt is always made,
+        // instead of failing fast on a background auto-submit's recent failure.
+        google_index_direct()->clear_token_failure_cache();
 
         $results = [];
         foreach ($urls as $url) {

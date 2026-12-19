@@ -103,7 +103,6 @@ jQuery(document).ready(function($) {
         formData.append('feature_solution', $('#metasync_feature_solution').val() || '');
         formData.append('issue_message', message);
         formData.append('issue_severity', $('#metasync_issue_severity').val());
-        formData.append('include_user_info', $('#metasync_include_user_info').is(':checked'));
 
         // Add file if selected
         if ($fileInput && $fileInput.files && $fileInput.files[0]) {

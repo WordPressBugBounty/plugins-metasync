@@ -44,30 +44,120 @@ Class Metasync_otto_html{
     private $cached_elements = [];
 
     /**
+     * Protect script/style blocks without asking PCRE to search through their
+     * contents. The old shielding regex backtracked across very large inline
+     * stylesheets and could return NULL on page-builder pages.
+     *
+     * @param string $html
+     * @return array{0:string,1:array<string,string>}
+     */
+    private function protect_script_style_blocks($html) {
+        $store = [];
+        $output = '';
+        $copy_cursor = 0;
+        $scan_cursor = 0;
+        $length = strlen((string) $html);
+        $index = 0;
+        $token_prefix = '__METASYNC_PROTECTED_' . substr(hash('sha256', uniqid('', true) . microtime(true)), 0, 16) . '_';
+        while (strpos($html, $token_prefix) !== false) {
+            $token_prefix .= 'x';
+        }
+        $next_script = stripos($html, '<script', $scan_cursor);
+        $next_style  = stripos($html, '<style', $scan_cursor);
+
+        while ($next_script !== false || $next_style !== false) {
+            if ($next_script === false || ($next_style !== false && $next_style < $next_script)) {
+                $open = $next_style;
+                $tag  = 'style';
+            } else {
+                $open = $next_script;
+                $tag  = 'script';
+            }
+
+            $after_name = $open + 1 + strlen($tag);
+            $boundary = $html[$after_name] ?? '';
+            if ($boundary !== '>' && $boundary !== '/' && $boundary !== '' && !ctype_space($boundary)) {
+                $scan_cursor = $after_name;
+                if ($tag === 'style') {
+                    $next_style = stripos($html, '<style', $scan_cursor);
+                } else {
+                    $next_script = stripos($html, '<script', $scan_cursor);
+                }
+                continue;
+            }
+
+            $open_end = strpos($html, '>', $after_name);
+            if ($open_end === false) {
+                break;
+            }
+
+            $close_search = $open_end + 1;
+            $close_end = false;
+            while (true) {
+                $close_start = stripos($html, '</' . $tag, $close_search);
+                if ($close_start === false) {
+                    break;
+                }
+
+                $close_after_name = $close_start + 2 + strlen($tag);
+                $close_boundary = $html[$close_after_name] ?? '';
+                if ($close_boundary !== '>' && $close_boundary !== '/' && $close_boundary !== '' && !ctype_space($close_boundary)) {
+                    $close_search = $close_after_name;
+                    continue;
+                }
+
+                $close_end = strpos($html, '>', $close_after_name);
+                if ($close_end !== false) {
+                    $close_end++;
+                }
+                break;
+            }
+
+            if ($close_end === false) {
+                # Preserve an unterminated block and everything after it. This
+                # keeps later script/style contents from being mistaken for HTML.
+                $token = $token_prefix . $tag . '_' . ($index++) . '__';
+                $store[$token] = substr($html, $open);
+                $output .= substr($html, $copy_cursor, $open - $copy_cursor) . $token;
+                $copy_cursor = $length;
+                break;
+            }
+
+            $token = $token_prefix . $tag . '_' . ($index++) . '__';
+            $store[$token] = substr($html, $open, $close_end - $open);
+            $output .= substr($html, $copy_cursor, $open - $copy_cursor) . $token;
+            $copy_cursor = $close_end;
+            $scan_cursor = $close_end;
+
+            if ($next_script !== false && $next_script < $scan_cursor) {
+                $next_script = stripos($html, '<script', $scan_cursor);
+            }
+            if ($next_style !== false && $next_style < $scan_cursor) {
+                $next_style = stripos($html, '<style', $scan_cursor);
+            }
+        }
+
+        if ($copy_cursor < $length) {
+            $output .= substr($html, $copy_cursor);
+        }
+
+        return [$output, $store];
+    }
+
+    /**
      * Escape bare < characters in text content that SimpleHtmlDom misinterprets as HTML tags.
      * Example: "<4 microns" gets parsed as a tag, corrupting the DOM and breaking page layout.
      * Only targets < followed by digits (never valid HTML tag starts).
      * Protects <script> and <style> blocks where < appears in code.
      */
     private function sanitize_text_less_than($html) {
-        $protected = [];
-        $html = preg_replace_callback(
-            '/<(script|style)([\s>])(.*?)<\/\1>/si',
-            function($match) use (&$protected) {
-                $placeholder = '<!--METASYNC_PROTECTED_' . count($protected) . '-->';
-                $protected[$placeholder] = $match[0];
-                return $placeholder;
-            },
-            $html
-        );
-
-        $html = preg_replace('/<(?=\d)/', '&lt;', $html);
-
-        if (!empty($protected)) {
-            $html = str_replace(array_keys($protected), array_values($protected), $html);
+        [$html, $protected] = $this->protect_script_style_blocks($html);
+        $sanitized = preg_replace('/<(?=\d)/', '&lt;', $html);
+        if ($sanitized !== null) {
+            $html = $sanitized;
         }
 
-        return $html;
+        return strtr($html, $protected);
     }
 
     /**
@@ -164,18 +254,9 @@ Class Metasync_otto_html{
      * @return string HTML with every unquoted attribute value quoted.
      */
     private function quote_unquoted_attribute_values($html) {
-        # Shield <script>/<style> bodies — their contents can contain '<' and '='
-        # and must never be treated as markup.
-        $protected = array();
-        $html = preg_replace_callback(
-            '/<(script|style)\b([^>]*)>(.*?)<\/\1>/is',
-            function ($m) use (&$protected) {
-                $token = '<!--METASYNC_ATTRQ_' . count($protected) . '-->';
-                $protected[$token] = $m[0];
-                return $token;
-            },
-            $html
-        );
+        # Shield <script>/<style> bodies with the linear scanner so a huge inline
+        # stylesheet cannot exhaust PCRE backtracking before tag processing starts.
+        [$html, $protected] = $this->protect_script_style_blocks($html);
 
         # Walk real tags only. The alternation lets a quoted value contain '>'
         # so the tag boundary is found correctly. Possessive quantifiers (*+ / ++)
@@ -204,11 +285,7 @@ Class Metasync_otto_html{
             $result = $html;
         }
 
-        if (!empty($protected)) {
-            $result = str_replace(array_keys($protected), array_values($protected), $result);
-        }
-
-        return $result;
+        return strtr($result, $protected);
     }
 
     /**
@@ -322,6 +399,33 @@ Class Metasync_otto_html{
     }
 
     /**
+     * Whether a captured style block has a real closing tag.
+     *
+     * @param string $style_tag
+     * @return bool
+     */
+    private function has_style_close_tag($style_tag) {
+        $open_end = strpos($style_tag, '>');
+        if ($open_end === false) {
+            return false;
+        }
+
+        $search = $open_end + 1;
+        while (($close_start = stripos($style_tag, '</style', $search)) !== false) {
+            $after_name = $close_start + strlen('</style');
+            $boundary = $style_tag[$after_name] ?? '';
+            if ($boundary !== '>' && $boundary !== '/' && $boundary !== '' && !ctype_space($boundary)) {
+                $search = $after_name;
+                continue;
+            }
+
+            return strpos($style_tag, '>', $after_name) !== false;
+        }
+
+        return false;
+    }
+
+    /**
      * / Capture ALL <style> blocks before DOM processing.
      *
      * SimpleHtmlDom can lose or corrupt <style> blocks during parse/serialize,
@@ -333,16 +437,23 @@ Class Metasync_otto_html{
      */
     private function capture_style_blocks($html) {
         $blocks = [];
-        if (preg_match_all('/<style[^>]*>.*?<\/style>/si', $html, $matches)) {
-            foreach ($matches[0] as $style_tag) {
-                if (preg_match('/id=["\']([^"\']+)["\']/', $style_tag, $id_match)) {
-                    $key = $id_match[1];
-                } else {
-                    $key = 'anon_' . md5($style_tag);
-                }
-                $blocks[$key] = $style_tag;
+        [, $protected] = $this->protect_script_style_blocks($html);
+
+        foreach ($protected as $style_tag) {
+            if (stripos($style_tag, '<style') !== 0 || !$this->has_style_close_tag($style_tag)) {
+                continue;
             }
+
+            $open_end = strpos($style_tag, '>');
+            $open_tag = $open_end === false ? $style_tag : substr($style_tag, 0, $open_end + 1);
+            if (preg_match('/id=["\']([^"\']+)["\']/', $open_tag, $id_match)) {
+                $key = $id_match[1];
+            } else {
+                $key = 'anon_' . md5($style_tag);
+            }
+            $blocks[$key] = $style_tag;
         }
+
         return $blocks;
     }
 
@@ -876,6 +987,97 @@ Class Metasync_otto_html{
         
     }
 
+    /**
+     * Does an internal-fetch response carry a robots noindex signal?
+     *
+     * Two independent signals, either is enough:
+     *  - an X-Robots-Tag response header containing the noindex or none
+     *    directive (none is exactly equivalent to noindex, nofollow and is
+     *    common on membership gates)
+     *  - a meta tag in the head whose name attribute is robots or googlebot
+     *    and whose content attribute carries noindex or none. The name and
+     *    content attributes are parsed, not substring-matched, so a
+     *    description like "when to use noindex" on an unrelated meta tag
+     *    cannot fire the guard.
+     *
+     * The scan is bounded to the first 16384 bytes of the document on every
+     * code path. A real robots meta sits within the first kilobytes of any
+     * head; the fixed window is what keeps the cost constant on very large
+     * documents (scanning everything before </head> would be unbounded) and
+     * is immune to a literal </head> inside a comment or script truncating
+     * the scan ahead of the real tag. A miss costs one un-optimized render;
+     * a false positive costs the same. Neither serves wrong content.
+     *
+     * @param mixed  $response wp_remote_get response array.
+     * @param string $html_body Response body.
+     * @return bool True when the fetched copy says noindex.
+     */
+    public static function internal_fetch_carries_noindex($response, $html_body) {
+        if (function_exists('wp_remote_retrieve_header')) {
+            $x_robots_tag = wp_remote_retrieve_header($response, 'x-robots-tag');
+            if (is_array($x_robots_tag)) {
+                // The same header may arrive more than once; WP then returns
+                // an array rather than a string.
+                $x_robots_tag = implode(', ', $x_robots_tag);
+            }
+            $x_robots_tag = (string) $x_robots_tag;
+            if ($x_robots_tag !== '' && preg_match('/\b(?:noindex|none)\b/i', $x_robots_tag)) {
+                return true;
+            }
+        }
+
+        if (!is_string($html_body) || $html_body === '') {
+            return false;
+        }
+
+        $head = substr($html_body, 0, 16384);
+
+        if (!preg_match_all('/<meta\b[^>]*>/i', $head, $meta_tags)) {
+            return false;
+        }
+        foreach ($meta_tags[0] as $meta_tag) {
+            if (!preg_match('/\bname\s*=\s*["\']?(?:robots|googlebot)\b/i', $meta_tag)) {
+                continue;
+            }
+            if (preg_match('/\bcontent\s*=\s*(["\'])(.*?)\1/i', $meta_tag, $content)
+                && preg_match('/\b(?:noindex|none)\b/i', $content[2])) {
+                return true;
+            }
+            // Unquoted content attribute value.
+            if (preg_match('/\bcontent\s*=\s*([^"\'>\s]+)/i', $meta_tag, $content)
+                && preg_match('/\b(?:noindex|none)\b/i', $content[1])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Do OTTO's own suggestions for this URL include a robots noindex
+     * recommendation? When they do, a noindex in the fetched copy is expected
+     * (OTTO is about to apply it anyway) and the noindex guard must not fire.
+     *
+     * @param array $replacement_data OTTO suggestions for the route.
+     * @return bool True when OTTO itself recommends noindex for this URL.
+     */
+    public static function replacement_data_recommends_noindex($replacement_data) {
+        if (empty($replacement_data['header_replacements']) || !is_array($replacement_data['header_replacements'])) {
+            return false;
+        }
+        foreach ($replacement_data['header_replacements'] as $item) {
+            if (!is_array($item) || ($item['name'] ?? '') !== 'robots') {
+                continue;
+            }
+            $value = isset($item['recommended_value']) && is_string($item['recommended_value'])
+                ? $item['recommended_value']
+                : (string) ($item['value'] ?? '');
+            if ($value !== '' && stripos($value, 'noindex') !== false) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     # function to get tag attributes
     function get_tag_attributes($tag){
 
@@ -1049,6 +1251,41 @@ Class Metasync_otto_html{
 			if (function_exists('metasync_otto_report_render_failure')) {
 			    metasync_otto_report_render_failure('HTTP_FETCH_EMPTY', 'Internal fetch returned empty body or non-200 status (HTTP ' . intval($response_code) . ')', [], 'warning');
 			}
+            return false;
+        }
+
+        # Noindex guard for gated sites.
+        #
+        # The internal fetch identifies itself with OTTO's own user agent and
+        # carries only the visitor's cookies, so any gate that admits verified
+        # crawlers but not anonymous strangers serves this fetch its noindex
+        # login page instead of the real content. Echoing that copy on the real
+        # URL tells crawlers to drop the page (a customer site lost 73 of 96
+        # products to this). Fail open instead, exactly like the fetch-error,
+        # non-200 and redirect-mismatch cases above: return false so the caller
+        # lets WordPress render the request, and the site's own bot
+        # verification decides what the crawler sees.
+        #
+        # The one exception: when OTTO's own suggestions for this URL include
+        # a robots noindex recommendation, a noindex in the fetched copy is
+        # expected and the guard must not fire.
+        if (self::internal_fetch_carries_noindex($route_html, $html_body)
+            && !self::replacement_data_recommends_noindex($replacement_data)) {
+            if (class_exists('Metasync_Otto_Render_Strategy')) {
+                # Label the downstream fail-open NOINDEX_MISMATCH rather than
+                # the generic HTTP_FETCH_FAILED, so cache-cap telemetry and
+                # support reports can tell a gated noindex copy apart from a
+                # broken loopback.
+                Metasync_Otto_Render_Strategy::set_http_fetch_declined_noindex(true);
+            }
+            if (function_exists('metasync_otto_report_render_failure')) {
+                metasync_otto_report_render_failure(
+                    'NOINDEX_MISMATCH',
+                    'Internal fetch returned a noindex page the original request would not get; serving the WordPress render instead',
+                    array('route' => $route),
+                    'warning'
+                );
+            }
             return false;
         }
 
@@ -3485,6 +3722,110 @@ Class Metasync_otto_html{
     }
 
     /**
+     * Resolve one social title or description through the shared precedence chain.
+     *
+     * The chain is the only place that knows whether the customer key or OTTO's
+     * staging key wins, including the global priority setting and the per-post
+     * Disable OTTO toggle. Call sites must not restate that order.
+     *
+     * 'is_override' stays true only for a customer value that differs from the
+     * meta box default. An OTTO-sourced value is not a customer override: the
+     * later metabox pass marks overrides with data-metasync-og, and an OTTO
+     * value must not be marked that way. When the shared class is missing (a
+     * partial upgrade), the historical customer-key read is the fallback so
+     * the page still renders.
+     *
+     * The OTTO staging tier is consulted only while SEO Meta Priority is
+     * 'otto'. With the setting off, an empty customer key falls through to the
+     * caller's default (the post title, or the inherited OG value) rather than
+     * a stale staging row the live payload did not ask for. The per-post
+     * Disable OTTO toggle still drops the tier when the setting is on.
+     *
+     * @param  int    $post_id
+     * @param  string $field        Metasync_Seo_Precedence field name.
+     * @param  string $customer_key Customer meta key for this field.
+     * @param  string $otto_key     OTTO staging meta key for this field.
+     * @param  string $customer_raw Value already read from the customer key.
+     * @param  string $default      Meta box default for the field.
+     * @return array{value:string,is_override:bool}
+     */
+    private function resolve_social_text($post_id, $field, $customer_key, $otto_key, $customer_raw, $default) {
+        $customer_override = ($customer_raw !== '' && $customer_raw !== $default);
+
+        if (!class_exists('Metasync_Seo_Precedence')) {
+            return [
+                'value'       => $customer_raw,
+                'is_override' => $customer_override,
+            ];
+        }
+
+        $options = [];
+        if (!$this->social_priority_is_otto()) {
+            $options['include_otto'] = false;
+        }
+
+        $resolved = Metasync_Seo_Precedence::resolve($post_id, $field, Metasync_Seo_Precedence::TYPE_POST, $options);
+        $value    = (string) $resolved['value'];
+        $key      = (string) $resolved['key'];
+
+        if ($value === '') {
+            return ['value' => '', 'is_override' => false];
+        }
+
+        // Only the customer key can be an override, and only when it differs
+        // from the default the meta box would have persisted on its own.
+        $is_override = ($key === $customer_key && $value !== $default);
+
+        // An imported tier is migration data, not a per-post override of OTTO.
+        // Leave it to the existing gap-fill path rather than forcing a tag.
+        if ($key !== '' && $key !== $customer_key && $key !== $otto_key) {
+            return ['value' => '', 'is_override' => false];
+        }
+
+        return [
+            'value'       => $value,
+            'is_override' => $is_override,
+        ];
+    }
+
+    /**
+     * Whether SEO Meta Priority is set to prefer approved OTTO values.
+     *
+     * Anything else — including an unreadable option — keeps the historical
+     * render order, where a blank customer social field gap-fills from the
+     * post title or the inherited OG value rather than OTTO staging.
+     *
+     * @return bool
+     */
+    private function social_priority_is_otto() {
+        if (!$this->callable_static('Metasync', 'get_option')) {
+            return false;
+        }
+
+        $general = Metasync::get_option('general');
+        if (!is_array($general) || !isset($general['seo_priority'])) {
+            return false;
+        }
+
+        return $general['seo_priority'] === 'otto';
+    }
+
+    /**
+     * Whether a static method is callable on a class in this request.
+     *
+     * Class and method arrive as parameters so static analysis cannot narrow
+     * the check against the current source snapshot. A partial upgrade can
+     * pair this file with an older Metasync class that has no get_option().
+     *
+     * @param string $class
+     * @param string $method
+     * @return bool
+     */
+    private function callable_static($class, $method) {
+        return class_exists($class) && method_exists($class, $method);
+    }
+
+    /**
      * Apply the per-post "Social Media & Open Graph" meta box precedence over OTTO.
      *
      * Precedence per tag: an explicit meta box value set by the user wins over OTTO;
@@ -3553,29 +3894,78 @@ Class Metasync_otto_html{
             $defaults = Metasync_OpenGraph::get_instance()->get_default_og_values($post_id);
         }
 
-        $title_is_custom = ($og_title_set !== '' && $og_title_set !== $defaults['title']);
-        $desc_is_custom  = ($og_desc_set  !== '' && $og_desc_set  !== $defaults['description']);
+        # Resolved text fields come from the shared precedence chain. OTTO's
+        # staging tier is included only while SEO Meta Priority is 'otto'; with
+        # the setting off an empty customer key falls through to the default
+        # below. The per-post Disable OTTO toggle still drops that tier when
+        # the setting is on. Images have no OTTO tier and stay a direct
+        # meta-box read.
+        #
+        # A customer value that differs from the meta box default is an
+        # override: it replaces an existing tag. A value that came from OTTO's
+        # staging key is not a customer override — marking it as one would
+        # stamp data-metasync-og="override" on a value the customer did not
+        # type. Those render as fill, and only when the tag is still absent
+        # after dedup (which itself keys off data-metasync-seo / data-otto,
+        # and has already run).
+        $og_title_resolved = $this->resolve_social_text(
+            $post_id,
+            'og_title',
+            '_metasync_og_title',
+            '_metasync_otto_og_title',
+            $og_title_set,
+            $defaults['title']
+        );
+        $og_desc_resolved = $this->resolve_social_text(
+            $post_id,
+            'og_description',
+            '_metasync_og_description',
+            '_metasync_otto_og_description',
+            $og_desc_set,
+            $defaults['description']
+        );
+
+        $title_is_custom = $og_title_resolved['is_override'];
+        $desc_is_custom  = $og_desc_resolved['is_override'];
         $image_is_custom = ($og_image_set !== '' && $og_image_set !== $defaults['image']);
 
-        # Resolved values (explicit value first, then the meta box default).
-        $og_title = $og_title_set !== '' ? $og_title_set : $defaults['title'];
-        $og_desc  = $og_desc_set  !== '' ? $og_desc_set  : $defaults['description'];
+        # Resolved values (chain winner first, then the meta box default).
+        $og_title = $og_title_resolved['value'] !== '' ? $og_title_resolved['value'] : $defaults['title'];
+        $og_desc  = $og_desc_resolved['value'] !== '' ? $og_desc_resolved['value'] : $defaults['description'];
         $og_image = $og_image_set !== '' ? $og_image_set : $defaults['image'];
         $og_type  = $og_type_set  ?: 'article';
         $site_name = get_bloginfo('name');
 
+        $tw_title_resolved = $this->resolve_social_text(
+            $post_id,
+            'twitter_title',
+            '_metasync_twitter_title',
+            '_metasync_otto_twitter_title',
+            $tw_title_set,
+            $defaults['title']
+        );
+        $tw_desc_resolved = $this->resolve_social_text(
+            $post_id,
+            'twitter_description',
+            '_metasync_twitter_description',
+            '_metasync_otto_twitter_description',
+            $tw_desc_set,
+            $defaults['description']
+        );
+
         # Twitter inherits the OG value when its own field is blank; a user-customized
         # og:image therefore also overrides OTTO's twitter:image (the meta box treats them
-        # as one). A twitter field is custom if its own value differs from the default OR
-        # the OG field it inherits was customized.
+        # as one). A twitter field is custom if its own customer value differs from the
+        # default OR the OG field it inherits was customized. An OTTO-sourced twitter
+        # value is not a customer override.
         $tw_card  = $tw_card_set ?: 'summary_large_image';
-        $tw_title = $tw_title_set !== '' ? $tw_title_set : $og_title;
-        $tw_desc  = $tw_desc_set  !== '' ? $tw_desc_set  : $og_desc;
+        $tw_title = $tw_title_resolved['value'] !== '' ? $tw_title_resolved['value'] : $og_title;
+        $tw_desc  = $tw_desc_resolved['value'] !== '' ? $tw_desc_resolved['value'] : $og_desc;
         $tw_image = $tw_image_set !== '' ? $tw_image_set : $og_image;
 
-        $tw_title_is_custom = ($tw_title_set !== '' && $tw_title_set !== $defaults['title'])       || $title_is_custom;
-        $tw_desc_is_custom  = ($tw_desc_set  !== '' && $tw_desc_set  !== $defaults['description']) || $desc_is_custom;
-        $tw_image_is_custom = ($tw_image_set !== '' && $tw_image_set !== $defaults['image'])       || $image_is_custom;
+        $tw_title_is_custom = $tw_title_resolved['is_override'] || $title_is_custom;
+        $tw_desc_is_custom  = $tw_desc_resolved['is_override'] || $desc_is_custom;
+        $tw_image_is_custom = ($tw_image_set !== '' && $tw_image_set !== $defaults['image']) || $image_is_custom;
 
         # twitter:site: per-post value, else the site-wide handle from Social Meta settings.
         # twitter:site / twitter:image:alt are not auto-defaulted by the meta box, so a
@@ -3707,8 +4097,10 @@ Class Metasync_otto_html{
     /**
      * Deduplicate meta tags by a specific attribute (property= or name=).
      *
-     * When duplicates exist and one carries a data-otto marker, keep only
-     * the OTTO version. Otherwise keep the first occurrence.
+     * This runs before the metabox precedence pass. When several tags share
+     * the attribute, the keeper is chosen by marker, not by data-metasync-og:
+     * a data-metasync-seo tag first, then a data-otto tag, otherwise the first
+     * occurrence. The later pass is what writes data-metasync-og.
      *
      * @param  string $html      Full HTML.
      * @param  string $attr_name Attribute name: 'property' or 'name'.

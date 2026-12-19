@@ -83,6 +83,7 @@ function metasync_uninstall_cleanup() {
 		'metasync_check_debug_limits',
 		'metasync_speed_cache_cleanup',
 		'metasync_bing_indexnow_submit_event',
+		'metasync_google_index_submit_event',
 		'metasync_ph_flush_rollups',
 	);
 	foreach ( $cron_hooks as $cron_hook ) {

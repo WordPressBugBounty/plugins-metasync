@@ -2331,6 +2331,22 @@ class Metasync_Rest_Api
 	}
 
 	/**
+	 * Whether a site administrator allowed Content Genius to update existing
+	 * posts the plugin did not create (General settings > Content Genius).
+	 *
+	 * Off by default. Only the settings form writes it; the MCP settings tool
+	 * and the sync API cannot, so a leaked API key cannot switch it on.
+	 *
+	 * @return bool
+	 */
+	private function is_unmanaged_update_allowed()
+	{
+		$general = Metasync::get_option('general');
+		return is_array($general)
+			&& filter_var($general['cg_update_existing_content'] ?? false, FILTER_VALIDATE_BOOLEAN);
+	}
+
+	/**
 	 * Whether a post type may be published through the sync API.
 	 *
 	 * Unregistered names (e.g. "coord_bogus") would otherwise be stored
@@ -2419,8 +2435,35 @@ class Metasync_Rest_Api
 
 		// Getting JSON Params
 		$request_data = array($request);
-		if ($array_response == false)
+		if ($array_response == false) {
 			$request_data = $request->get_json_params();
+
+			# Payload-shape guard (REST path only). The contract is a JSON
+			# array of post objects. A missing/invalid JSON body (null) or a
+			# bare scalar cannot be processed at all, and a single post object
+			# sent without the [ ] wrapper would otherwise be iterated value by
+			# value, feeding plain strings into the per-item pipeline. Reject
+			# both up front with a structured 400 — before any author switch,
+			# content conversion or insert — mirroring updateItems.
+			if (!is_array($request_data)) {
+				return new WP_Error(
+					'rest_post_invalid_payload',
+					'createItem expects a JSON array of post objects, e.g. [{"post_title":"..."}].',
+					array('status' => 400)
+				);
+			}
+			if ($request_data !== array_values($request_data)) {
+				foreach ($request_data as $top_level_value) {
+					if (!is_array($top_level_value)) {
+						return new WP_Error(
+							'rest_post_invalid_payload',
+							'createItem expects a JSON array of post objects; wrap a single post object in [ ].',
+							array('status' => 400)
+						);
+					}
+				}
+			}
+		}
 
 		// Looping for payload for posts
 		$respCreatePosts = array();
@@ -3476,14 +3519,56 @@ class Metasync_Rest_Api
 
 			# This namespace exists for platform-synced content only: a post
 			# the plugin did not create must never be mutated through it, even
-			# when addressed by exact ID or URL.
+			# when addressed by exact ID or URL -- unless a site administrator
+			# opted in (General settings > Content Genius). That opt-in covers
+			# rewriting the content of an existing, publicly visible post or page
+			# in place. It never lets the sync API change the post's type, status,
+			# author, slug or parent, or delete it.
 			if (get_post_meta($post_id, 'metasync_post', true) !== 'yes') {
-				$data[] = array(
-					'error' => 'rest_post_not_managed',
-					'message' => 'This post was not created through the plugin and cannot be updated via the sync API.',
-					'post_id' => (int) $post_id,
-				);
-				continue;
+				if (!$this->is_unmanaged_update_allowed()) {
+					$data[] = array(
+						'error' => 'rest_post_not_managed',
+						'message' => 'This post was not created through the plugin and cannot be updated via the sync API. A site administrator can allow this in the General settings of the plugin, in the Content Rendering section ("Update Existing Pages When the URL Matches").',
+						'post_id' => (int) $post_id,
+					);
+					continue;
+				}
+				if (!in_array($post_data->post_type, array('post', 'page'), true)) {
+					$data[] = array(
+						'error' => 'rest_post_invalid_post_type',
+						'message' => sprintf('Existing content of type "%s" cannot be updated through the sync API. Only posts and pages can.', $post_data->post_type),
+						'post_id' => (int) $post_id,
+					);
+					continue;
+				}
+				if ($post_data->post_status !== 'publish' || !empty($post_data->post_password)) {
+					$data[] = array(
+						'error' => 'rest_post_not_published',
+						'message' => 'Only published, non-password-protected content that was not created through the plugin can be updated through the sync API.',
+						'post_id' => (int) $post_id,
+					);
+					continue;
+				}
+				if (isset($post['post_type']) && !empty($post['post_type'])
+					&& sanitize_text_field($post['post_type']) !== $post_data->post_type) {
+					$data[] = array(
+						'error' => 'rest_post_type_locked',
+						'message' => sprintf('This existing %s was not created through the plugin, so its post type cannot be changed through the sync API.', $post_data->post_type),
+						'post_id' => (int) $post_id,
+					);
+					continue;
+				}
+				# Rewrite the content in place: a live post keeps its status,
+				# author, slug and parent. Changing any of them would move or
+				# unpublish a page that has inbound links and traffic.
+				# It is also written as ordinary content: no landing-page mode, which
+				# would swap the page's template and delete its builder meta.
+				unset($post['post_status'], $post['post_author'], $post['permalink'], $post['post_parent'], $post['otto_ai_page']);
+				# Never plant a redirect on a live URL, and leave the owner's own
+				# categories and tags alone (the category helper replaces them even
+				# in append mode because wp_create_categories assigns them first).
+				unset($post['redirection_enable'], $post['redirection_type'], $post['redirection_url']);
+				unset($post['post_categories'], $post['post_tags']);
 			}
 
 			# An explicit Content Genius post_type selection is allowed to
@@ -4030,6 +4115,11 @@ class Metasync_Rest_Api
 		$pageTemplate = 'default';
 		$isOttoAiPage = !empty($payload['otto_ai_page']) && filter_var($payload['otto_ai_page'], FILTER_VALIDATE_BOOLEAN);
 		foreach ($post_ids as $post_id) {
+			# A customer's page updated in place (admin opt-in) keeps the template
+			# and style data its owner chose; only plugin-owned pages are templated.
+			if (get_post_meta($post_id, 'metasync_post', true) !== 'yes') {
+				continue;
+			}
 			/*
 			check if the payload for style_data and otto_ai_page is set or not
 			Also Check if the otto_ai_page is true or not if set true

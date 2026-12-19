@@ -41,6 +41,9 @@ class Metasync_PostHog {
     // Hard cap for flat counter maps accepted by sanitize_properties().
     private const FLAT_MAP_LIMIT = 25;
     // Property keys never sent, at every level. Checked AFTER sanitize_key().
+    // Exception: the explicit issue report (track_issue_report()) is posted
+    // directly and never passes through sanitize_properties(), so it may carry
+    // site_url and similar contact fields. Never route those via track()/feature().
     private const DENYLIST_KEYS = array('site_url', 'api_key', 'password', 'email', 'name', 'content', 'url', 'token', 'uuid');
     // Lifecycle events fire right before the request ends (deactivation
     // redirects and exits immediately after), so they are sent synchronously —
@@ -287,7 +290,7 @@ class Metasync_PostHog {
             'targeted_object_cache' => array('metasync_targeted_object_cache', '', array(
                 '' => array('1', 'one_string', false),
             ), ''),
-            'execution' => array('metasync_execution_settings', '', array(), 'max_execution_time max_memory_limit log_batch_size action_scheduler_batches otto_rate_limit otto_cache_ttl queue_cleanup_days'),
+            'execution' => array('metasync_execution_settings', '', array(), 'max_execution_time max_memory_limit log_batch_size action_scheduler_batches otto_rate_limit otto_cache_ttl queue_cleanup_days otto_max_buffer_level'),
             'db_cleanup' => array('metasync_db_cleanup_settings', '', array(
                 'enabled' => array(false, 'truthy', false),
                 'clean_post_revisions' => array(true, 'truthy', false),
@@ -866,6 +869,8 @@ class Metasync_PostHog {
      * global telemetry disable switch and require a configured PostHog key.
      * Only this fixed, bounded allowlist may be sent; do not route report data
      * through feature(), whose sanitizer intentionally rejects free text.
+     * Site details (site admin email, site URL, connection state, OTTO
+     * project id) are always attached.
      *
      * @param array $report Report fields from the validated admin handler.
      * @return bool Whether the report was handed to the transport.
@@ -930,6 +935,10 @@ class Metasync_PostHog {
             'is_whitelabel' => !empty($report['is_whitelabel']),
             'has_whitelabel_brand' => !empty($report['whitelabel_brand_name']),
         );
+        // Support contact details: always sent with an explicit report so
+        // support can identify the site and reach the person who filed it.
+        // Never includes an API key, token or other secret.
+        $properties = array_merge($properties, $this->get_issue_report_contact_details());
         // Do not expose the reversible site group to sites that did not opt in
         // to general analytics. The report still has a pseudonymous distinct_id.
         if ($this->is_opted_in()) {
@@ -956,6 +965,46 @@ class Metasync_PostHog {
         ));
 
         return true;
+    }
+
+    /**
+     * Site identification details attached to every issue report.
+     *
+     * This event bypasses sanitize_properties(), so denylisted names such as
+     * `site_url` are allowed here. These properties must never be routed
+     * through track() or feature(), whose sanitizer would drop them. Only
+     * identifiers are returned: no API key, token or secret.
+     *
+     * @return array
+     */
+    private function get_issue_report_contact_details() {
+        $details = array(
+            'site_admin_email' => sanitize_email((string) get_option('admin_email', '')),
+            'site_url' => esc_url_raw((string) home_url('/')),
+            'is_connected_to_searchatlas' => false,
+            'otto_project_id' => '',
+        );
+
+        // Best effort and independent: one lookup failing must not drop the other.
+        try {
+            if (class_exists('Metasync_Heartbeat_Manager')) {
+                $details['is_connected_to_searchatlas'] = (bool) Metasync_Heartbeat_Manager::instance()->is_heartbeat_connected();
+            }
+        } catch (Throwable $e) {
+            $details['is_connected_to_searchatlas'] = false;
+        }
+        try {
+            if (class_exists('Metasync')) {
+                $general = Metasync::get_option('general');
+                if (is_array($general) && !empty($general['otto_pixel_uuid']) && is_string($general['otto_pixel_uuid'])) {
+                    $details['otto_project_id'] = sanitize_text_field($general['otto_pixel_uuid']);
+                }
+            }
+        } catch (Throwable $e) {
+            $details['otto_project_id'] = '';
+        }
+
+        return $details;
     }
 
     /**

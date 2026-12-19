@@ -90,6 +90,20 @@ class Metasync_Otto_Clone_Meta_Cleaner {
     ];
 
     /**
+     * Request `action` values sent by duplicate plugins that copy meta AFTER
+     * `wp_insert_post()` returns. Cleanup for these is deferred to `shutdown`.
+     *
+     * - dt_duplicate_post_as_draft          — Duplicate Page (mndpsingh287)
+     * - njt_duplicate_page_save_as_new_post — WP Duplicate Page (NinjaTeam), single
+     * - wp_duplicate_page_bulk_action       — WP Duplicate Page (NinjaTeam), bulk
+     */
+    const DEFERRED_DUPLICATE_ACTIONS = [
+        'dt_duplicate_post_as_draft',
+        'njt_duplicate_page_save_as_new_post',
+        'wp_duplicate_page_bulk_action',
+    ];
+
+    /**
      * Remove every OTTO and social meta key from a duplicated post.
      *
      * @param int $new_post_id The duplicated post's ID.
@@ -137,7 +151,10 @@ class Metasync_Otto_Clone_Meta_Cleaner {
      * Also handles "Duplicate Page" by mndpsingh287 and NinjaTeam's "WP Duplicate
      * Page" plugin. These plugins copy meta after `wp_insert_post()` returns, so
      * cleanup is deferred to `shutdown` (which still fires after wp_redirect+exit),
-     * by which point their meta-copy loops have completed.
+     * by which point their meta-copy loops have completed. The request action
+     * is detected from both GET and POST, checking `action` and `action2`
+     * (list-table bulk forms), so the bulk path works whichever method the
+     * form uses.
      *
      * Skipped for normal updates so regular post saves are unaffected.
      *
@@ -160,18 +177,54 @@ class Metasync_Otto_Clone_Meta_Cleaner {
             return;
         }
 
-        # Duplicate Page (mndpsingh287) — detect via the admin URL action.
+        # Duplicate Page (mndpsingh287) / WP Duplicate Page (NinjaTeam) —
+        # detect via the request action (GET or POST, action or action2).
         # Defer cleanup to shutdown so the plugin's post-insert meta-copy
-        # loop has completed by the time we delete.
-        $action = isset($_GET['action']) // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only action check on a new post insert
-            ? sanitize_text_field(wp_unslash($_GET['action'])) // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only action check on a new post insert
-            : '';
-        if (in_array($action, ['dt_duplicate_post_as_draft', 'njt_duplicate_page_save_as_new_post', 'wp_duplicate_page_bulk_action'], true)) {
+        # loop has completed by the time we delete. A bulk run fires
+        # wp_insert_post once per duplicate, so each duplicate gets its own
+        # deferred cleanup.
+        $matched = array_intersect($this->get_request_duplicate_actions(), self::DEFERRED_DUPLICATE_ACTIONS);
+        if (!empty($matched)) {
             $cleaner = $this;
             add_action('shutdown', function () use ($cleaner, $post_id) {
                 $cleaner->strip_clone_meta($post_id);
             });
         }
+    }
+
+    /**
+     * Collect the request action values to match against
+     * DEFERRED_DUPLICATE_ACTIONS.
+     *
+     * WordPress list-table bulk forms submit both `action` (top selector) and
+     * `action2` (bottom selector); the unused one carries the '-1' "Bulk
+     * actions" placeholder. QA observed NinjaTeam 1.8.7 submitting its bulk
+     * form via GET, but POST is also read so detection does not depend on
+     * the form method. The merged request superglobal is intentionally not read
+     * (it can include cookie values).
+     *
+     * @return string[] Non-empty, sanitized action values.
+     */
+    private function get_request_duplicate_actions() {
+        $raw = [
+            isset($_GET['action']) ? $_GET['action'] : null, // phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- read-only action check on a new post insert; sanitized below
+            isset($_GET['action2']) ? $_GET['action2'] : null, // phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- read-only action check on a new post insert; sanitized below
+            isset($_POST['action']) ? $_POST['action'] : null, // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- read-only action check on a new post insert; sanitized below
+            isset($_POST['action2']) ? $_POST['action2'] : null, // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- read-only action check on a new post insert; sanitized below
+        ];
+
+        $actions = [];
+        foreach ($raw as $value) {
+            if (!is_scalar($value)) {
+                continue;
+            }
+            $value = sanitize_text_field(wp_unslash((string) $value));
+            if ($value === '' || $value === '-1') {
+                continue;
+            }
+            $actions[] = $value;
+        }
+        return $actions;
     }
 
     /**

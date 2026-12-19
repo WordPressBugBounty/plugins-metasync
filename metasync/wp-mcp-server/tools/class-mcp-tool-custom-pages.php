@@ -107,7 +107,10 @@ class MCP_Tool_Create_Custom_Page extends MCP_Tool_Base {
         update_post_meta($page_id, Metasync_Custom_Pages::META_HTML_ENABLED, $enable_raw_html ? '1' : '0');
 
         // Store HTML content (no sanitization - admin users are trusted)
-        update_post_meta($page_id, Metasync_Custom_Pages::META_HTML_CONTENT, wp_unslash($params['html_content']));
+        $stored_ok = Metasync_Custom_Pages::store_post_meta_exact($page_id, Metasync_Custom_Pages::META_HTML_CONTENT, $params['html_content']);
+        if (!$stored_ok) {
+            throw new Exception('The HTML content could not be stored reliably. Retry shortly.'); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- JSON-RPC error payload, JSON-encoded on output, never rendered as HTML; escaping here would corrupt message bytes
+        }
 
         // Store filename if provided
         if (!empty($params['filename'])) {
@@ -449,7 +452,17 @@ class MCP_Tool_Update_Custom_Page extends MCP_Tool_Base {
 
         // Update HTML content if provided
         if (isset($params['html_content'])) {
-            update_post_meta($page_id, Metasync_Custom_Pages::META_HTML_CONTENT, wp_unslash($params['html_content']));
+            // Share the per-page advisory lock with the visual editor and the
+            // metabox writer so a concurrent editor save cannot interleave.
+            $lock_name = Metasync_Custom_Pages::acquire_html_save_lock($page_id);
+            if ('' === $lock_name) {
+                throw new Exception('Another HTML save is in progress for this page. Retry shortly.'); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- JSON-RPC error payload, JSON-encoded on output, never rendered as HTML; escaping here would corrupt message bytes
+            }
+            $stored_ok = Metasync_Custom_Pages::store_post_meta_exact($page_id, Metasync_Custom_Pages::META_HTML_CONTENT, $params['html_content']);
+            Metasync_Custom_Pages::release_html_save_lock($lock_name);
+            if (!$stored_ok) {
+                throw new Exception('The HTML content could not be stored reliably. Retry shortly.'); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- JSON-RPC error payload, JSON-encoded on output, never rendered as HTML; escaping here would corrupt message bytes
+            }
         }
 
         // Update raw HTML mode if provided

@@ -165,7 +165,8 @@ class Metasync_Settings_Fields {
                 'priority' => 55,
                 'default_open' => false,
                 'fields' => array(
-                    'default_page_builder'
+                    'default_page_builder',
+                    'cg_update_existing_content'
                 )
             ),
             'llms_txt' => array(
@@ -829,7 +830,8 @@ class Metasync_Settings_Fields {
             'action_scheduler_batches' => 1,
             'otto_rate_limit' => 10,
             'otto_cache_ttl' => 30,
-            'queue_cleanup_days' => 31
+            'queue_cleanup_days' => 31,
+            'otto_max_buffer_level' => 5
         );
     }
 
@@ -1036,6 +1038,24 @@ class Metasync_Settings_Fields {
                         <?php endif; ?>
                         <?php endif; ?>
                     </div>
+
+                    <div>
+                        <label style="display: block; color: var(--dashboard-text-primary); margin-bottom: 8px; font-weight: 500;">
+                            Buffer Compatibility Limit:
+                            <?php Metasync::render_tooltip_icon('otto_max_buffer_level', 'How many plugins may hold output buffers open before ' . Metasync::get_whitelabel_otto_name() . ' switches from fast in-memory rendering to its slower HTTP rendering method. If ' . Metasync::get_whitelabel_otto_name() . ' stopped optimizing after you installed a new plugin, support may suggest raising this limit. Range 1-20; default 5.'); ?>
+                        </label>
+                        <div style="display: flex; align-items: center; gap: 10px;">
+                            <input type="number"
+                                   id="otto_max_buffer_level"
+                                   name="otto_max_buffer_level"
+                                   value="<?php echo esc_attr($settings['otto_max_buffer_level']); ?>"
+                                   min="1"
+                                   max="20"
+                                   required
+                                   style="width: 100px; padding: 8px; border: 1px solid var(--dashboard-border); border-radius: 6px; background: var(--dashboard-card-bg); color: var(--dashboard-text-primary);" />
+                            <span style="color: var(--dashboard-text-secondary);">buffers</span>
+                        </div>
+                    </div>
                     </div>
                 </div>
 
@@ -1179,6 +1199,7 @@ class Metasync_Settings_Fields {
             'disable_language_alternates_metabox' => sprintf('Hide the Language Alternates (hreflang) panel in the block editor and stop %1$s emitting any hreflang tags on the front end, including the auto-detected WPML entries. While disabled, %1$s does not manage or override this data — another SEO plugin, or WPML itself, is free to handle it. Saved values are kept and restored if you re-enable this.', $plugin_name),
             'disable_seo_metabox' => 'Hide the SEO Title & Meta Description meta box from post and page edit screens. This removes the Classic editor SEO fields (the Gutenberg sidebar is unaffected).',
             'open_external_links' => sprintf('Automatically add target="_blank" attribute to external links appearing in your posts, pages, and other post types when rendered by %s.', $otto_name),
+            'cg_update_existing_content' => sprintf('Off by default. When enabled, an article published from %1$s whose URL matches an existing page or post on this site updates that page or post instead of being rejected. Enable this if updates to previously published articles are being rejected.', $plugin_name),
             'content_genius_sync_roles' => 'Select which WordPress user roles should be synchronized with Content Genius. This determines which users will have their profiles and permissions synced for content collaboration.',
             'permalink_structure' => sprintf('Displays your current WordPress permalink structure. %s works best with pretty permalinks (not "Plain"). If you see a warning, visit Settings > Permalinks to change your structure.', $plugin_name),
             'hide_dashboard_framework' => sprintf('Hide the main %s dashboard from the WordPress admin menu. This is useful if you want to reduce menu clutter but still keep the plugin active.', $plugin_name),

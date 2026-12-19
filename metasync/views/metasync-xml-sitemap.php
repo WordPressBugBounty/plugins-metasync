@@ -77,6 +77,12 @@ require_once dirname(__DIR__) . '/includes/sitemap-taxonomy-picker.php';
             $video_url_count = $video_sm_exists ? substr_count($video_xml, '<url>') : 0;
             $total_url_count = $url_count + $news_url_count + $video_url_count;
             $any_sitemap_exists = $sitemap_exists || $news_sm_exists || $video_sm_exists;
+
+            // Split layout: one small file per post type / taxonomy, built on
+            // request. The tiles must describe that honestly — a scoped bust
+            // reads as "refreshing on next request", never "Not Generated".
+            $split_layout = Metasync_Sitemap_Generator::is_split_enabled();
+            $split_pending = $split_layout ? $sitemap_generator->get_split_pending_rebuild_count() : 0;
             ?>
 
             <div class="metasync-sitemap-status-grid">
@@ -90,6 +96,29 @@ require_once dirname(__DIR__) . '/includes/sitemap-taxonomy-picker.php';
                             if ($sitemap_exists && $sitemap_generator->is_virtual_mode()): ?>
                                 <span style="color: #2271b1; font-size: 12px; margin-left: 5px;">(Virtual)</span>
                             <?php endif; ?>
+                        </div>
+                        <?php if ($any_sitemap_exists && $split_pending > 0): ?>
+                            <div class="stat-sub" style="color: var(--dashboard-text-secondary); font-size: 12px; margin-top: 2px;">
+                                <?php
+                                printf(
+                                    /* translators: %s: number of sitemap files. */
+                                    esc_html(_n('%s file refreshes automatically on its next request.', '%s files refresh automatically on their next request.', (int) $split_pending, 'metasync')),
+                                    esc_html(number_format_i18n((int) $split_pending))
+                                );
+                                ?>
+                            </div>
+                        <?php endif; ?>
+                    </div>
+                </div>
+
+                <div class="metasync-sitemap-stat">
+                    <div class="stat-icon"><span class="dashicons dashicons-networking"></span></div>
+                    <div class="stat-content">
+                        <div class="stat-label">Layout</div>
+                        <div class="stat-value stat-value-small">
+                            <?php echo $split_layout
+                                ? esc_html__('Split — one file per type', 'metasync')
+                                : esc_html__('Single file set', 'metasync'); ?>
                         </div>
                     </div>
                 </div>
@@ -321,7 +350,12 @@ require_once dirname(__DIR__) . '/includes/sitemap-taxonomy-picker.php';
                     </button>
                     <p class="metasync-button-description">
                         <?php
-                        $urls_per_sitemap = $sitemap_generator->get_urls_per_sitemap();
+                        // Under the split layout the cap that matters is the per-type one
+                        // (metasync_sitemap_split_urls_per_file), not the flat
+                        // chunk size.
+                        $urls_per_sitemap = $split_layout
+                            ? $sitemap_generator->get_split_urls_per_file()
+                            : $sitemap_generator->get_urls_per_sitemap();
                         if (!empty($active_sitemap_plugins)): ?>
                             Creates sitemap files (split into <?php echo number_format($urls_per_sitemap); ?> URLs each) and disables conflicting sitemaps.
                         <?php else: ?>
@@ -424,19 +458,34 @@ require_once dirname(__DIR__) . '/includes/sitemap-taxonomy-picker.php';
                     $urls_per_file = $sitemap_generator->get_urls_per_sitemap();
                     $total_urls = $url_count;
                     foreach ($sitemap_files as $index => $sitemap_file):
-                        // Calculate URLs in this file
-                        $start_url = ($index * $urls_per_file) + 1;
-                        $end_url = min(($index + 1) * $urls_per_file, $total_urls);
-                        $urls_in_file = $end_url - $start_url + 1;
+                        // Under the split layout every document carries its
+                        // own recorded URL count; the flat chunk arithmetic
+                        // (start/end derived from one global chunk size)
+                        // produces inverted ranges and negative counts
+                        // against per-type files capped at a different size.
+                        $has_recorded_count = $split_layout && isset($sitemap_file['url_count']);
+                        $start_url = 0;
+                        $end_url = 0;
+                        if ($has_recorded_count) {
+                            $urls_in_file = (int) $sitemap_file['url_count'];
+                        } else {
+                            $start_url = ($index * $urls_per_file) + 1;
+                            $end_url = min(($index + 1) * $urls_per_file, $total_urls);
+                            $urls_in_file = $end_url - $start_url + 1;
+                        }
                     ?>
                     <tr>
                         <td>
                             <div class="sitemap-filename"><?php echo esc_html($sitemap_file['filename']); ?></div>
                             <div class="sitemap-url-range">
-                                URLs <?php echo number_format($start_url); ?> - <?php echo number_format($end_url); ?>
+                                <?php if ($split_layout): ?>
+                                    <?php echo number_format($urls_in_file); ?> URL<?php echo $urls_in_file === 1 ? '' : 's'; ?>
+                                <?php else: ?>
+                                    URLs <?php echo number_format($start_url); ?> - <?php echo number_format($end_url); ?>
+                                <?php endif; ?>
                             </div>
                         </td>
-                        <td><?php echo number_format($urls_in_file); ?></td>
+                        <td><?php echo $has_recorded_count || !$split_layout ? number_format($urls_in_file) : '&mdash;'; ?></td>
                         <td>
                             <?php
                             if ($last_generated) {

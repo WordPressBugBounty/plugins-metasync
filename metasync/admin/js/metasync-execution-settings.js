@@ -102,7 +102,8 @@ jQuery(document).ready(function ($) {
 			log_batch_size: $('#log_batch_size').val(),
 			action_scheduler_batches: $('#action_scheduler_batches').val(),
 			otto_rate_limit: $('#otto_rate_limit').val(),
-			queue_cleanup_days: $('#queue_cleanup_days').val()
+			queue_cleanup_days: $('#queue_cleanup_days').val(),
+			otto_max_buffer_level: $('#otto_max_buffer_level').val()
 		};
 
 		// Clear previous error highlights
@@ -175,6 +176,15 @@ jQuery(document).ready(function ($) {
 			highlightInvalidField($('#queue_cleanup_days'), false);
 			if (!hasError) {
 				errorField = $('#queue_cleanup_days');
+				hasError = true;
+			}
+		}
+		var bufferLevel = parseInt(formData.otto_max_buffer_level, 10);
+		if (isNaN(bufferLevel) || bufferLevel < 1 || bufferLevel > 20) {
+			showMessage('Buffer Compatibility Limit must be between 1 and 20.', 'error');
+			highlightInvalidField($('#otto_max_buffer_level'), false);
+			if (!hasError) {
+				errorField = $('#otto_max_buffer_level');
 				hasError = true;
 			}
 		}

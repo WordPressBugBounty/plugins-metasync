@@ -585,7 +585,20 @@ class Metasync_Otto_Cache_Manager
             return;
         }
 
-        $url_pattern = isset($_POST['url_pattern']) ? sanitize_text_field(wp_unslash($_POST['url_pattern'])) : '';
+        require_once plugin_dir_path(dirname(__FILE__)) . 'otto/class-metasync-otto-excluded-urls-database.php';
+
+        // The pattern must keep its %XX percent-encoded octets: stripping them
+        // (sanitize_text_field) collapsed /caf%C3%A9-menu/ into /caf-menu/, so an
+        // exclusion silenced a different page and the encoded URL was rejected as a
+        // duplicate of the stripped row. method_exists() is the upgrade-window guard:
+        // during a plugin update an opcache can hold an older copy of the class
+        // without the helper, and the old sanitizer is the safe fallback.
+        $url_pattern = isset($_POST['url_pattern'])
+            // @phpstan-ignore-next-line function.alreadyNarrowedType
+            ? (method_exists('Metasync_Otto_Excluded_URLs_Database', 'sanitize_url_pattern')
+                ? Metasync_Otto_Excluded_URLs_Database::sanitize_url_pattern(wp_unslash($_POST['url_pattern']))
+                : sanitize_text_field(wp_unslash($_POST['url_pattern'])))
+            : '';
         $pattern_type = isset($_POST['pattern_type']) ? sanitize_text_field(wp_unslash($_POST['pattern_type'])) : 'exact';
         $description = isset($_POST['description']) ? sanitize_textarea_field(wp_unslash($_POST['description'])) : '';
 
@@ -638,7 +651,6 @@ class Metasync_Otto_Cache_Manager
             }
         }
 
-        require_once plugin_dir_path(dirname(__FILE__)) . 'otto/class-metasync-otto-excluded-urls-database.php';
         $db = new Metasync_Otto_Excluded_URLs_Database();
 
         $result = $db->add([
@@ -656,7 +668,7 @@ class Metasync_Otto_Cache_Manager
             return;
         }
 
-        if ($result === 'reactivated' || $result === true) {
+        if ($result === 'reactivated' || $result === 'promoted' || $result === true) {
             // Consent-gated analytics: excluding URLs from OTTO is an opt-out signal.
             Metasync_PostHog::feature('otto_opt_out', [
                 'scope' => 'pattern',
@@ -665,7 +677,7 @@ class Metasync_Otto_Cache_Manager
             ]);
         }
 
-        if ($result === 'reactivated') {
+        if ($result === 'reactivated' || $result === 'promoted') {
             $db->clear_cache();
 
             if ($pattern_type === 'exact') {
@@ -681,7 +693,9 @@ class Metasync_Otto_Cache_Manager
             }
 
             wp_send_json_success([
-                'message' => 'Previously inactive URL pattern has been reactivated. Cache cleared.',
+                'message' => $result === 'promoted'
+                    ? 'URL was auto-excluded and is now a manual exclusion. Cache cleared.'
+                    : 'Previously inactive URL pattern has been reactivated. Cache cleared.',
             ]);
             return;
         }

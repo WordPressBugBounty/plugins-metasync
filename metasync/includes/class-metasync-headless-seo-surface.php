@@ -1797,9 +1797,9 @@ class Metasync_Headless_Seo_Surface
      * Metasync_Seo_Precedence's, so the global "SEO Meta Priority" setting
      * (which demotes the customer's value below OTTO's on request) and the
      * per-post "Disable OTTO" toggle apply to the headless payload exactly as
-     * they apply to WP-side rendering. Keywords follow the same shared order
-     * for their field; the OG/Twitter resolvers use the shared social chains
-     * (stand-down aware, never demoted). See precedence_keys().
+     * they apply to WP-side rendering. Keywords and the OG/Twitter text fields
+     * follow the same shared order for their field, including the priority
+     * demotion. See precedence_keys().
      *
      * @param array   $meta Raw post meta.
      * @param WP_Post $post
@@ -1824,7 +1824,7 @@ class Metasync_Headless_Seo_Surface
      * stored tier wins — the global priority setting and the OTTO toggle both
      * included — so for title, description and keywords a headless frontend
      * sees the tier order the rendered page resolves through. The OG/Twitter
-     * fields use the shared social chains (stand-down aware, never demoted).
+     * text fields use the same shared chains, including the priority demotion.
      *
      * @param array   $meta Raw post meta.
      * @param WP_Post $post
@@ -2039,18 +2039,18 @@ class Metasync_Headless_Seo_Surface
     }
 
     /**
-     * og:title: a customised OG title -> OTTO -> imported -> Yoast -> the SEO title.
+     * og:title: the shared social chain, then Yoast, then the SEO title.
      *
-     * The tier order and membership come from the shared precedence chain, so
-     * the per-post OTTO stand-down applies; the order otherwise never moves
-     * (social fields are not governed by the priority setting).
+     * The tier order comes from the shared precedence chain, so the per-post
+     * OTTO stand-down and the global SEO Meta Priority setting both apply.
+     * Under OTTO priority the customer key sits below OTTO's staging key.
      *
      * The OG meta box pre-fills its title from the post title and persists that
-     * default on save, so a non-empty `_metasync_og_title` is not on its own
-     * evidence of intent. Treating it as one would let an auto-filled post title
-     * quietly outrank a deliberately-set SEO title on every ordinary edit. The
-     * value counts only when it differs from that default — the same comparison
-     * Metasync_SEO_Conflict_Handler makes.
+     * default on save, so a `_metasync_og_title` equal to the post title is not
+     * evidence of intent. It is skipped wherever it sits in the chain — the
+     * same comparison Metasync_SEO_Conflict_Handler makes — so a snapshot
+     * cannot outrank OTTO once the setting has demoted it, and cannot outrank
+     * a deliberately-set SEO title when the setting is off.
      *
      * @param array   $meta  Raw post meta.
      * @param WP_Post $post
@@ -2060,19 +2060,7 @@ class Metasync_Headless_Seo_Surface
     private static function resolve_og_title($meta, $post, $title)
     {
         $keys = self::precedence_keys(Metasync_Seo_Precedence::FIELD_OG_TITLE, $post);
-
-        # The customer tier leads (OG chains never demote) and only counts when
-        # it differs from the post title: the meta box pre-fills its fields from
-        # the post and persists those defaults on save.
-        if (isset($keys[0]) && $keys[0] === '_metasync_og_title') {
-            $customer = self::first($meta, array($keys[0]));
-            if ($customer !== '' && $customer !== (string) $post->post_title) {
-                return $customer;
-            }
-            array_shift($keys);
-        }
-
-        $resolved = self::first($meta, $keys);
+        $resolved = self::first_social_text($meta, $keys, '_metasync_og_title', (string) $post->post_title);
 
         if ($resolved === '') {
             $resolved = self::yoast_value($meta, '_yoast_wpseo_opengraph-title', $post);
@@ -2085,12 +2073,13 @@ class Metasync_Headless_Seo_Surface
      * og:description: the stored MetaSync/OTTO tiers in precedence order, then
      * Yoast, then the meta description.
      *
-     * OG chains never demote (the global priority setting governs title,
-     * description and keywords only), so the order here is the historical one;
-     * what the shared chain adds is the per-post OTTO stand-down, which drops
-     * OTTO's staging tier from the tier order the same way the rendered page's
-     * emitter drops it. (The emitter additionally collapses stored snapshot
-     * values the raw one-pass read here does not — a rendered-page concern.)
+     * The shared chain applies the global priority setting and the per-post
+     * OTTO stand-down, the same way the rendered page's emitter does. (The
+     * emitter additionally collapses stored snapshot values the raw one-pass
+     * read here does not — a rendered-page concern.) The customer key is not
+     * skipped when it equals the page description: that comparison is the
+     * excerpt default, not the SEO description, and skipping it would let
+     * OTTO staging beat a value the editor typed.
      *
      * @param array   $meta        Raw post meta.
      * @param string  $description Already-resolved meta description.
@@ -2099,7 +2088,10 @@ class Metasync_Headless_Seo_Surface
      */
     private static function resolve_og_description($meta, $description, $post)
     {
-        $resolved = self::first($meta, self::precedence_keys(Metasync_Seo_Precedence::FIELD_OG_DESCRIPTION, $post));
+        $resolved = self::first(
+            $meta,
+            self::precedence_keys(Metasync_Seo_Precedence::FIELD_OG_DESCRIPTION, $post)
+        );
 
         if ($resolved === '') {
             $resolved = self::yoast_value($meta, '_yoast_wpseo_opengraph-description', $post);
@@ -2170,9 +2162,10 @@ class Metasync_Headless_Seo_Surface
      * twitter:title: the stored MetaSync/OTTO tiers in precedence order, then
      * Yoast, then the OG title.
      *
-     * Same shared chain as the OG fields: no demotion (social fields are not
-     * governed by the priority setting), but the per-post OTTO stand-down drops
-     * OTTO's staging tier.
+     * Same shared chain as the OG fields, including the priority demotion and
+     * the per-post OTTO stand-down. The customer key is read as stored: the
+     * rendered page collapses a twitter title only when it matches the og
+     * title default, not the raw post title.
      *
      * @param array   $meta     Raw post meta.
      * @param string  $og_title Already-resolved OG title.
@@ -2181,7 +2174,10 @@ class Metasync_Headless_Seo_Surface
      */
     private static function resolve_twitter_title($meta, $og_title, $post)
     {
-        $resolved = self::first($meta, self::precedence_keys(Metasync_Seo_Precedence::FIELD_TWITTER_TITLE, $post));
+        $resolved = self::first(
+            $meta,
+            self::precedence_keys(Metasync_Seo_Precedence::FIELD_TWITTER_TITLE, $post)
+        );
 
         if ($resolved === '') {
             $resolved = self::yoast_value($meta, '_yoast_wpseo_twitter-title', $post);
@@ -2194,6 +2190,10 @@ class Metasync_Headless_Seo_Surface
      * twitter:description: the stored MetaSync/OTTO tiers in precedence order,
      * then Yoast, then the OG description.
      *
+     * The customer key is read as stored. Under OTTO priority the staging key
+     * already leads the chain, so a twitter description that happens to equal
+     * the resolved OG description is not skipped.
+     *
      * @param array   $meta           Raw post meta.
      * @param string  $og_description Already-resolved OG description.
      * @param WP_Post $post
@@ -2201,7 +2201,10 @@ class Metasync_Headless_Seo_Surface
      */
     private static function resolve_twitter_description($meta, $og_description, $post)
     {
-        $resolved = self::first($meta, self::precedence_keys(Metasync_Seo_Precedence::FIELD_TWITTER_DESCRIPTION, $post));
+        $resolved = self::first(
+            $meta,
+            self::precedence_keys(Metasync_Seo_Precedence::FIELD_TWITTER_DESCRIPTION, $post)
+        );
 
         if ($resolved === '') {
             $resolved = self::yoast_value($meta, '_yoast_wpseo_twitter-description', $post);
@@ -2416,6 +2419,40 @@ class Metasync_Headless_Seo_Surface
         }
 
         return '';
+    }
+
+    /**
+     * First non-empty social value, skipping a customer key that only echoes
+     * the post title.
+     *
+     * Used only for og:title. The meta box persists the post title as the
+     * default, and that snapshot is not evidence of intent wherever the
+     * customer key sits. Description and twitter fields do not use this: their
+     * rendered comparators are the excerpt and the OG field, not the values
+     * those resolvers already hold.
+     *
+     * @param array    $meta         Raw post meta.
+     * @param string[] $keys         Ordered keys from the shared chain.
+     * @param string   $customer_key Customer meta key that may hold a default.
+     * @param string   $echo         Value the meta box would have persisted.
+     * @return string
+     */
+    private static function first_social_text($meta, array $keys, $customer_key, $echo)
+    {
+        $filtered = array();
+
+        foreach ($keys as $key) {
+            if ($key === $customer_key) {
+                $customer = self::first($meta, array($customer_key));
+                if ($customer === '' || $customer === $echo) {
+                    continue;
+                }
+            }
+
+            $filtered[] = $key;
+        }
+
+        return self::first($meta, $filtered);
     }
 
     /**

@@ -2,9 +2,9 @@
 Contributors: shahrukhlinkgraph
 Tags: seo, ai seo, otto, otto seo, schema
 Requires at least: 6.3
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 2.7.10
+Stable tag: 2.7.11
 License: GPL v3
 License URI: https://www.gnu.org/licenses/gpl-3.0.txt
 
@@ -116,6 +116,25 @@ Yes. The 404 Monitor logs every not-found URL with hit counts and suggests redir
 2.7.8 brings important fixes for SEO output, OTTO behavior and settings, plus stability improvements. Updating takes about a minute and all of your settings are preserved.
 
 == Changelog ==
+= 2.7.11 =
+* Fix: The OTTO HTTP fallback no longer serves optimized pages to crawlers when the page's robots meta blocks indexing
+* Fix: OTTO server-side rendering no longer fails on pages with very large inline styles
+* Fix: Sitemap requests no longer trigger rebuild-and-retry loops after a timeout
+* Fix: OTTO manual-exclusion URL matching works correctly on subdirectory installs and with encoded URLs
+* Fix: Adding an OTTO exclusion manually promotes the existing auto-excluded URL to a manual exclusion instead of duplicating it
+* Fix: robots.txt operations on multisite only affect the current site, and backup imports require proper authorization
+* Fix: The SEO Health top pagination bar no longer overlaps the table header
+* Fix: Headless live refresh batches count only still-stale objects so the walk resumes from the correct position
+* Fix: Google Instant Indexing auto-submission is deferred to a scheduled job with quota guards
+* Fix: Clone-meta cleanup detects duplicates created through NinjaTeam bulk actions
+* Fix: The create item MCP tool validates its payload and reports clear errors instead of failing silently
+* Fix: The visual editor preserves complete documents, including content outside the main body
+* Improvement: The SEO Meta Priority setting now covers Open Graph and Twitter title and description, so approved values can take precedence with your custom text kept as the fallback
+* Improvement: The XML sitemap can be split per post type and taxonomy for large sites (ships disabled behind a setting)
+* Improvement: Report an Issue can include your contact email and site details with the report
+* Improvement: Admins can allow Content Genius to update existing content
+* Improvement: Revoked MCP keys are deleted automatically after a short retention window
+
 = 2.7.10 =
 * Fix: OTTO cache keys are built from a normalized URL so host, port and path variants of the same page share one cache entry and forged Host headers cannot drain API calls
 * Fix: Pages that merely contain the text "Fatal error" or "Parse error" are no longer wrongly excluded from OTTO optimization and caching

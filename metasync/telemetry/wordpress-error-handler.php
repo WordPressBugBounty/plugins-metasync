@@ -173,6 +173,9 @@ class MetaSync_WordPress_Error_Handler {
                 'trace' => $exception->getTraceAsString(),
                 'exception_object' => $exception
             ));
+            // Never let a captured plugin exception terminate the request as a
+            // "clean" empty 200: surface it to the client as a 500.
+            $this->emit_uncaught_exception_response();
             return;
         }
 
@@ -183,6 +186,50 @@ class MetaSync_WordPress_Error_Handler {
         }
     }
     
+    /**
+     * Structured REST error body for an uncaught plugin exception.
+     *
+     * Deliberately generic: no exception message, file path or trace is ever
+     * exposed to the HTTP client (those go to Sentry only).
+     *
+     * @return array
+     */
+    public static function build_rest_exception_payload() {
+        return array(
+            'code' => 'metasync_internal_error',
+            'message' => 'An internal error occurred while processing the request.',
+            'data' => array('status' => 500),
+        );
+    }
+
+    /**
+     * Turn a captured uncaught plugin exception into a 500 response.
+     *
+     * Returning from an exception handler ends the request; without this the
+     * client receives an empty HTTP 200. REST requests additionally get a
+     * structured JSON error body. Must never throw itself.
+     */
+    private function emit_uncaught_exception_response() {
+        try {
+            if (headers_sent()) {
+                return;
+            }
+
+            http_response_code(500);
+
+            if (defined('REST_REQUEST') && REST_REQUEST) {
+                $charset = function_exists('get_option') ? get_option('blog_charset', 'UTF-8') : 'UTF-8';
+                header('Content-Type: application/json; charset=' . ($charset ? $charset : 'UTF-8'));
+                if (function_exists('wp_json_encode')) {
+                    echo wp_json_encode(self::build_rest_exception_payload());
+                }
+            }
+        } catch (Throwable $e) {
+            // The exception handler itself must never throw.
+            return;
+        }
+    }
+
     /**
      * Capture fatal errors
      */

@@ -206,11 +206,24 @@ class Metasync_Otto_Frontend_Toolbar {
 			&& (int) get_queried_object_id() === $post_id;
 
 		if ( $is_this_posts_request ) {
-			// Derived exactly as otto/otto_pixel.php (metasync_start_otto) derives it,
-			// character for character. The goal is not a canonically correct URL but
-			// the *same* URL the render gate weighed, so the indicator and the render
-			// can never reach opposite conclusions — including on a subdirectory
-			// install, where both are wrong in the same direction.
+			// Derived by the same shared helper the render gate uses
+			// (Metasync_Otto_Excluded_URLs_Database::current_request_url()), so the
+			// goal stays what it always was: not a canonically correct URL but the
+			// *same* URL the render gate weighed, so the indicator and the render can
+			// never reach opposite conclusions — on a subdirectory install and for
+			// percent-encoded slugs, where both used to be wrong in the same
+			// direction. The class_exists()/method_exists() pair is the upgrade-window
+			// guard: during a plugin update an opcache can hold an older copy of the
+			// class without the helper.
+			if ( class_exists( 'Metasync_Otto_Excluded_URLs_Database' )
+				// @phpstan-ignore-next-line function.alreadyNarrowedType
+				&& method_exists( 'Metasync_Otto_Excluded_URLs_Database', 'current_request_url' ) ) {
+				return Metasync_Otto_Excluded_URLs_Database::current_request_url();
+			}
+
+			// Upgrade window: the previous release's derivation, kept character for
+			// character so a mixed-version install still agrees with the render gate's
+			// own fallback above.
 			$request_uri = sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ?? '' ) );
 
 			return home_url( strtok( $request_uri, '?' ) ?: $request_uri );

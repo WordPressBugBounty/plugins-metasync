@@ -951,6 +951,12 @@ class Metasync_External_Importer
      */
     public function import_robots($plugin)
     {
+        // Writing the imported robots.txt is an admin-level change; check the
+        // capability here, at the write, not only at the AJAX entry point.
+        if (!current_user_can('manage_options')) {
+            return ['success' => false, 'message' => 'Insufficient permissions.'];
+        }
+
         if (!in_array($plugin, ['yoast', 'rankmath', 'aioseo'], true)) {
             return ['success' => false, 'message' => 'Invalid plugin specified.'];
         }
@@ -1008,6 +1014,13 @@ class Metasync_External_Importer
     }
 
     private function get_robots_content_from_file() {
+        // The physical robots.txt is the main site's on multisite (shared by
+        // the whole network). Importing it into a subsite would clone the
+        // main site's rules into that subsite's virtual storage, so subsites
+        // only import DB-stored source content.
+        if (is_multisite() && !is_main_site()) {
+            return '';
+        }
         $robots_file = ABSPATH . 'robots.txt';
         if (file_exists($robots_file)) {
             return file_get_contents($robots_file);

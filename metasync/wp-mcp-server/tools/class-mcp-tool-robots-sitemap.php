@@ -104,14 +104,22 @@ class MCP_Tool_Get_Robots_Txt extends MCP_Tool_Base {
             throw new Exception($content->get_error_message()); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- JSON-RPC error payload, JSON-encoded on output, never rendered as HTML; escaping here would corrupt message bytes
         }
 
+        // scope/file_path describe what is actually served, from the same
+        // source the content came from: 'physical' only when the live source
+        // is the file. Otherwise file_path stays null so an agent does not
+        // reasonably conclude it can edit that file (multisite subsites under
+        // the network-shared file, and virtual-only hosts).
+        $source = $robots_txt->get_content_source();
+
         return $this->success([
             'content' => $content,
             // Backward-compatible name: true when a physical file OR MetaSync
             // virtual content exists. physical_file_exists disambiguates.
             'file_exists' => $robots_txt->file_exists(),
             'physical_file_exists' => $robots_txt->has_physical_file(),
-            'source' => $robots_txt->get_content_source(),
-            'file_path' => ABSPATH . 'robots.txt',
+            'source' => $source,
+            'file_path' => ('physical' === $source) ? ABSPATH . 'robots.txt' : null,
+            'scope' => $source,
             'url' => site_url('robots.txt'),
             'is_writable' => $robots_txt->is_writable()
         ]);
@@ -178,7 +186,9 @@ class MCP_Tool_Update_Robots_Txt extends MCP_Tool_Base {
         }
 
         return $this->success([
-            'file_path' => ABSPATH . 'robots.txt',
+            // Null after a virtual-only write: nothing landed in the physical
+            // file (multisite subsites and hosts without a writable root).
+            'file_path' => ('physical' === $outcome['mode']) ? ABSPATH . 'robots.txt' : null,
             'bytes_written' => $outcome['written'] ? strlen($content) : 0,
             // 'physical' = the real file on disk, 'virtual' = option storage
             // on hosts where no physical robots.txt can exist. Reported so an
@@ -218,15 +228,18 @@ class MCP_Tool_Get_Sitemap_Status extends MCP_Tool_Base {
         // Load MetaSync sitemap generator for authoritative existence check
         require_once plugin_dir_path(dirname(dirname(__FILE__))) . 'sitemap/class-metasync-sitemap-generator.php';
 
-        // Get MetaSync sitemap info
-        $sitemap_files = get_option('metasync_sitemap_files', []);
-        $total_urls = get_option('metasync_sitemap_total_urls', 0);
-        $last_generated = get_option('metasync_sitemap_last_generated', false);
-        $auto_update = get_option('metasync_sitemap_auto_update', false);
-
         // Use the plugin's three-step check (virtual → tracked → physical)
         // instead of raw file_exists() which misses virtual/tracked sitemaps
         $sitemap_generator = new Metasync_Sitemap_Generator();
+
+        // Get MetaSync sitemap info. get_sitemap_files() derives the list
+        // from the split freshness set under the split layout, so a site
+        // whose documents were built on request by crawlers (no manual warm
+        // yet) is still described truthfully.
+        $sitemap_files = $sitemap_generator->get_sitemap_files();
+        $total_urls = get_option('metasync_sitemap_total_urls', 0);
+        $last_generated = get_option('metasync_sitemap_last_generated', false);
+        $auto_update = get_option('metasync_sitemap_auto_update', false);
 
         $sitemap_info = [
             'sitemap_index_url' => home_url('/sitemap_index.xml'),
@@ -236,6 +249,15 @@ class MCP_Tool_Get_Sitemap_Status extends MCP_Tool_Base {
             'auto_update_enabled' => $auto_update,
             'sitemap_exists' => $sitemap_generator->sitemap_exists()
         ];
+
+        // Split layout: describe the per-type layout and its pending
+        // rebuilds so agents read a scoped bust as "refreshing", never as a
+        // missing sitemap.
+        $split_layout = Metasync_Sitemap_Generator::is_split_enabled();
+        $sitemap_info['layout'] = $split_layout ? 'split' : 'flat';
+        if ($split_layout) {
+            $sitemap_info['split_pending_rebuild_files'] = $sitemap_generator->get_split_pending_rebuild_count();
+        }
 
         // Check if WordPress XML sitemaps are enabled (WP 5.5+)
         $wp_sitemaps_enabled = function_exists('wp_sitemaps_get_server');
@@ -323,6 +345,13 @@ class MCP_Tool_Regenerate_Sitemap extends MCP_Tool_Base {
             'sitemap_url' => $sitemap_url,
             'sitemap_index' => $sitemap_url,
             'last_generated' => $last_generated,
+            // Under the split layout "regenerate" means the manual warm:
+            // every per-type file plus the index is rebuilt and swapped in
+            // through the staged-commit machinery. Under the flat layout it
+            // regenerates the single file set. Scoped invalidation (a save
+            // marking one type stale) is NOT a regeneration and never
+            // reports through this tool.
+            'layout' => Metasync_Sitemap_Generator::is_split_enabled() ? 'split' : 'flat',
             'message' => 'MetaSync sitemap generated successfully'
         ];
 

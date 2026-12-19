@@ -108,10 +108,53 @@ class Metasync_Otto_Render_Strategy {
     private static $http_fetch_no_cache = false;
 
     /**
+     * Whether the HTTP-path internal fetch returned a noindex page the
+     * original request would not get, so handle_route_html() declined it and
+     * render_via_http() must label the fail-open NOINDEX_MISMATCH instead of
+     * the generic HTTP_FETCH_FAILED. Reset per request in reset_request_state().
+     */
+    private static $http_fetch_declined_noindex = false;
+
+    /**
+     * Whether this request's internal fetch was declined by the noindex guard.
+     *
+     * @return bool
+     */
+    public static function http_fetch_declined_noindex() {
+        return self::$http_fetch_declined_noindex;
+    }
+
+    /**
+     * Record that this request's internal fetch was declined by the noindex
+     * guard (the fetched copy carried noindex the original request would not
+     * get). Set by handle_route_html(); read by render_via_http() so the
+     * cache-cap telemetry carries the precise reason.
+     *
+     * @param bool $declined
+     */
+    public static function set_http_fetch_declined_noindex($declined) {
+        self::$http_fetch_declined_noindex = (bool) $declined;
+    }
+
+    /**
      * User-Agent OTTO stamps on its own internal page fetch. Shared with
      * Otto_html_class so the sender and the detector cannot drift apart.
      */
     const INTERNAL_FETCH_USER_AGENT = 'MetaSync-OTTO-SSR';
+
+    /**
+     * Default output-buffer nesting cutoff. When more buffers than this are
+     * already open, is_buffer_available() refuses the buffer path and OTTO
+     * falls back to the internal HTTP fetch.
+     */
+    const DEFAULT_MAX_BUFFER_LEVEL = 5;
+
+    /**
+     * Hard ceiling for the configurable buffer cutoff (settings + filter).
+     * Values above this are clamped so an aggressive value cannot reintroduce
+     * the memory and ordering risks the cutoff exists to guard against.
+     */
+    const MAX_BUFFER_LEVEL_CEILING = 20;
 
     /**
      * Is the current request OTTO's own internal page fetch?
@@ -193,8 +236,48 @@ class Metasync_Otto_Render_Strategy {
     }
 
     /**
+     * Effective buffer nesting cutoff for is_buffer_available().
+     *
+     * Sources, in order: the otto_max_buffer_level execution setting (Advanced
+     * Settings, Execution Settings section; raw user input clamped on save
+     * but re-clamped here for defense in depth), then the
+     * 'metasync_otto_max_buffer_level' filter for code-level control. Falls
+     * back to DEFAULT_MAX_BUFFER_LEVEL when nothing is configured or a
+     * non-positive value arrives.
+     *
+     * Sites only reach this cutoff when no conflicting plugin forces the
+     * HTTP method: the forced list (Oxygen, SiteGround Optimizer, etc.) is
+     * evaluated earlier in determine_method() and is unaffected by this
+     * value, so raising it can never re-enable buffer mode on a stack where
+     * buffer rendering is known to corrupt output.
+     *
+     * @return int Cutoff between 1 and MAX_BUFFER_LEVEL_CEILING.
+     */
+    public static function get_max_buffer_level() {
+        $max = self::DEFAULT_MAX_BUFFER_LEVEL;
+
+        if (function_exists('get_option')) {
+            $settings = get_option('metasync_execution_settings', array());
+            $raw = $settings['otto_max_buffer_level'] ?? '';
+            if (is_numeric($raw)) {
+                $max = (int) $raw;
+            }
+        }
+
+        if (function_exists('apply_filters')) {
+            $max = (int) apply_filters('metasync_otto_max_buffer_level', $max);
+        }
+
+        if ($max < 1) {
+            return self::DEFAULT_MAX_BUFFER_LEVEL;
+        }
+
+        return min($max, self::MAX_BUFFER_LEVEL_CEILING);
+    }
+
+    /**
      * Check if output buffering is available and safe
-     * 
+     *
      * @return bool
      */
     private static function is_buffer_available() {
@@ -205,7 +288,7 @@ class Metasync_Otto_Render_Strategy {
 
         # Check buffer nesting level (too many nested buffers = risky)
         $current_level = ob_get_level();
-        if ($current_level > 5) {
+        if ($current_level > self::get_max_buffer_level()) {
             return false;
         }
 
@@ -797,6 +880,7 @@ class Metasync_Otto_Render_Strategy {
         self::$http_fetch_cookies    = array();
         self::$http_fetch_had_cookie = false;
         self::$http_fetch_no_cache   = false;
+        self::$http_fetch_declined_noindex = false;
     }
 
     /**

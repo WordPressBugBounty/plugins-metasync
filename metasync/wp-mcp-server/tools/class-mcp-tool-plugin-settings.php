@@ -315,7 +315,8 @@ class MCP_Tool_Get_Plugin_Settings extends MCP_Tool_Base {
                 'hide_dashboard_framework',
                 'show_admin_bar_status',
                 'enable_schema_markup',
-                'default_schema_type'
+                'default_schema_type',
+                'cg_update_existing_content'
             ],
             'seo' => [
                 'index_date_archives',
@@ -511,6 +512,20 @@ class MCP_Tool_Update_Plugin_Settings extends MCP_Tool_Base {
 
         // Sanitize sensitive fields
         $new_options = $this->sanitize_settings($new_options);
+        // The Content Genius update-existing-content opt-in is administrator-only.
+        // assert_no_read_only_keys() rejects the exact spellings; sanitize_key()
+        // lowercases every key, so any other spelling lands on this path only
+        // now. Restore the stored value (or drop the path when none is stored)
+        // so MCP can neither switch it on nor clear it, in merge or replace mode.
+        if (isset($current_options['general']) && is_array($current_options['general'])
+            && array_key_exists('cg_update_existing_content', $current_options['general'])) {
+            if (!isset($new_options['general']) || !is_array($new_options['general'])) {
+                $new_options['general'] = [];
+            }
+            $new_options['general']['cg_update_existing_content'] = $current_options['general']['cg_update_existing_content'];
+        } elseif (isset($new_options['general']) && is_array($new_options['general'])) {
+            unset($new_options['general']['cg_update_existing_content']);
+        }
         // sanitize_key() lowercases every key, so any spelling of the auth
         // token key that still reached this point lands on general.apikey only
         // now. Re-apply the stored token post-sanitize — the same guarantee
@@ -687,6 +702,10 @@ class MCP_Tool_Update_Plugin_Settings extends MCP_Tool_Base {
             // that documentation must get the same rejection rather than a
             // silent write into a bogus top-level "social" section.
             'social.otto_pixel_uuid'      => 'social.otto_pixel_uuid',
+            // Security opt-in: it widens what the sync API key may change, so
+            // only a logged-in administrator on the settings screen may set it.
+            'cg_update_existing_content'         => 'general.cg_update_existing_content',
+            'general.cg_update_existing_content' => 'general.cg_update_existing_content',
         ];
     }
 
@@ -703,6 +722,14 @@ class MCP_Tool_Update_Plugin_Settings extends MCP_Tool_Base {
             $addressed = array_key_exists($needle, $settings)
                 || (isset($settings[$section]) && is_array($settings[$section]) && array_key_exists($key, $settings[$section]));
             if ($addressed) {
+                if ($canonical === 'general.cg_update_existing_content') {
+                    throw new Exception(
+                        'Setting "general.cg_update_existing_content" is read-only through this tool: '
+                        . 'it lets a published article update an existing page or post with the same URL, so only a '
+                        . 'site administrator can change it, in the General settings of the plugin, in the '
+                        . 'Content Rendering section.'
+                    );
+                }
                 $canonical_display = ($canonical === 'social.otto_pixel_uuid')
                     ? 'general.otto_pixel_uuid'
                     : $canonical;

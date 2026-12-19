@@ -13,7 +13,13 @@ if (!defined('WPINC')) {
 }
 
 $site_url = get_site_url();
-$robots_url = trailingslashit($site_url) . 'robots.txt';
+// On a subdirectory multisite, /subsite/robots.txt is not the crawler-facing
+// robots URL and standard rewrites return a 404. Link to the network root,
+// which is the URL crawlers actually request. Per-host subsites keep their
+// own host URL; single sites and the main site use their normal URL.
+$robots_url = is_multisite() && !is_main_site()
+    ? network_home_url('robots.txt')
+    : trailingslashit($site_url) . 'robots.txt';
 ?>
 <div class="metasync-robots-txt-page">
     <?php if (!$is_writable): ?>
@@ -25,6 +31,27 @@ $robots_url = trailingslashit($site_url) . 'robots.txt';
                 <?php else: ?>
                     <?php esc_html_e('Cannot create robots.txt file. Please check that your WordPress root directory is writable.', 'metasync'); ?>
                 <?php endif; ?>
+            </p>
+        </div>
+    <?php endif; ?>
+
+    <?php if (Metasync_Robots_Txt::get_instance()->physical_file_shared_with_network()): ?>
+        <div class="notice notice-warning">
+            <p>
+                <strong><?php esc_html_e('Network notice:', 'metasync'); ?></strong>
+                <?php esc_html_e('This is a subsite of a multisite network with a physical robots.txt file. Crawlers fetching your /robots.txt receive that shared file, which only the main site of the network can edit.', 'metasync'); ?>
+                <?php if (Metasync_Robots_Txt::get_instance()->subsite_has_own_robots_url()): ?>
+                    <?php esc_html_e('Your changes here are saved to this subsite\'s own robots.txt content and take effect when the shared file is removed. Contact the network administrator to manage the shared file.', 'metasync'); ?>
+                <?php else: ?>
+                    <?php esc_html_e('Your changes here are saved to this subsite\'s own robots.txt content, but crawlers fetch the network host\'s robots.txt by default. Contact the network administrator to manage the shared file.', 'metasync'); ?>
+                <?php endif; ?>
+            </p>
+        </div>
+    <?php elseif (!Metasync_Robots_Txt::get_instance()->subsite_has_own_robots_url()): ?>
+        <div class="notice notice-info">
+            <p>
+                <strong><?php esc_html_e('Network notice:', 'metasync'); ?></strong>
+                <?php esc_html_e('This is a subsite of a subdirectory multisite network. Crawlers fetch the network host\'s robots.txt, which is managed by the main site of the network; the rules you save here are not fetched by crawlers by default.', 'metasync'); ?>
             </p>
         </div>
     <?php endif; ?>

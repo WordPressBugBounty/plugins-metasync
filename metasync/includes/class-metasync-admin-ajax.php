@@ -499,7 +499,7 @@ class Metasync_Admin_Ajax
 
     public function ajax_delete_robots_backup()
     {
-        if (!Metasync::current_user_has_plugin_access()) {
+        if (!Metasync::current_user_has_plugin_access() || !current_user_can('manage_options')) {
             wp_send_json_error(array('message' => esc_html__('Insufficient permissions', 'metasync')));
             return;
         }
@@ -530,7 +530,9 @@ class Metasync_Admin_Ajax
 
     public function ajax_restore_robots_backup()
     {
-        if (!Metasync::current_user_has_plugin_access()) {
+        // Restoring overwrites the live robots.txt, so it is admin-only
+        // (matches the plugin's other robots.txt write paths).
+        if (!Metasync::current_user_has_plugin_access() || !current_user_can('manage_options')) {
             wp_send_json_error(array('message' => esc_html__('Insufficient permissions', 'metasync')));
             return;
         }
@@ -806,7 +808,6 @@ class Metasync_Admin_Ajax
             $feature_solution = isset($_POST['feature_solution']) ? sanitize_textarea_field(wp_unslash($_POST['feature_solution'])) : '';
             $issue_message = isset($_POST['issue_message']) ? sanitize_textarea_field(wp_unslash($_POST['issue_message'])) : '';
             $issue_severity = isset($_POST['issue_severity']) ? sanitize_text_field(wp_unslash($_POST['issue_severity'])) : 'warning';
-            $include_user_info = isset($_POST['include_user_info']) && sanitize_text_field(wp_unslash($_POST['include_user_info'])) === 'true';
 
             # Validate request type and feature-specific fields.
             $valid_request_types = array('bug', 'question', 'feature');
@@ -929,8 +930,8 @@ class Metasync_Admin_Ajax
                 'severity_level' => $issue_severity
             );
 
-            # Add user information if requested
-            if ($include_user_info) {
+            # Always include the reporting user in the error-monitoring copy
+            {
                 $current_user = wp_get_current_user();
                 if ($current_user && $current_user->ID > 0) {
                     $system_context['reporter'] = array(
@@ -986,8 +987,8 @@ class Metasync_Admin_Ajax
                     'site_url' => $whitelabel_context['site_url']
                 );
                 
-                # Add user information if requested
-                if ($include_user_info) {
+                # Always include the reporting user in the error-monitoring copy
+                {
                     $current_user = wp_get_current_user();
                     if ($current_user && $current_user->ID > 0) {
                         $feedback_data['name'] = sanitize_text_field($current_user->display_name);

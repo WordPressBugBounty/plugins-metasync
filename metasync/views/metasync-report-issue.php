@@ -205,12 +205,7 @@ $system_info = array(
                     <p class="metasync-form-help-text">Upload a screenshot or image (JPEG, PNG, GIF, WebP). Max 5MB.</p>
                 </div>
 
-                <div class="metasync-form-group">
-                    <label class="metasync-checkbox-label">
-                        <input type="checkbox" id="metasync_include_user_info" name="include_user_info" checked />
-                        <span>Include current user information (username, email)</span>
-                    </label>
-                </div>
+                <p class="metasync-form-help-text" style="margin-bottom: 16px;">When you submit, we also send the site admin email, the site URL, your Search Atlas connection status and project ID to Search Atlas support, so our team can contact you. API keys and tokens are never sent.</p>
 
                 <div class="metasync-form-actions">
                     <button type="submit" class="button button-primary button-large" id="metasync-submit-report-btn">

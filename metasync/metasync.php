@@ -15,7 +15,7 @@
  * Plugin Name:       Search Atlas SEO - OTTO AI SEO Automation for WordPress
  * Plugin URI:        https://searchatlas.com/
  * Description:       AI-powered SEO & GEO for WordPress: OTTO auto-optimizes meta, schema & content, and helps you rank on Google and in AI search.
- * Version:           2.7.10
+ * Version:           2.7.11
  * Requires at least: 6.3
  * Requires PHP:      8.1
  * Author:            Search Atlas
@@ -59,7 +59,7 @@ require_once __DIR__ . '/includes/class-metasync-seo-restore.php';
  * Start at version 1.0.0 and use SemVer - https://semver.org
  * Rename this for your plugin and update it as you release new versions.
  */
-$metasync_version = '2.7.10';
+$metasync_version = '2.7.11';
 define('METASYNC_VERSION', preg_match('/^\d+\.\d+/', $metasync_version) ? $metasync_version : '9.9.9');
 /**
  * Define the current required php version 
@@ -590,6 +590,18 @@ function check_metasync_updates()
         // persisted staging mode so upgrades cannot keep routing API requests
         // to staging without a visible warning or a supported recovery path.
         delete_option('metasync_dev_endpoint_mode');
+
+        // The one-time Beaver Builder sitemap regeneration that used to run on
+        // 'init' after this upgrade has been removed: it ran a full sitemap
+        // rebuild inside ordinary page requests, and on hosts where the build
+        // exceeded max_execution_time its done-flag was never written, so the
+        // rebuild repeated on every page view until the site 503'd. The Beaver
+        // Builder exclusion itself lives in the generator. This upgrade already
+        // marks the sitemaps stale (see above), so the next crawler request or
+        // admin Generate rebuilds them without the template entries. Drop the
+        // leftover done-flag: on sites stuck in the retry loop the unset flag
+        // is what kept re-arming it.
+        delete_option('metasync_sitemap_bb_exclusion_applied');
 
         // Migration for v2.7.0+: Remove AI Agent, switch to plugin auth token, make MCP always-on
         if (version_compare($current_version, '2.7.0', '<')) {

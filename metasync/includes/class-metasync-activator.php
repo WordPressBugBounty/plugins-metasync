@@ -125,6 +125,8 @@ class Metasync_Activator
 		// IndexNow auto-submit: one single event per saved URL, so deactivation
 		// must sweep them all (wp_unschedule_hook clears every args variant).
 		'metasync_bing_indexnow_submit_event',
+		// Google Index auto-submit: same single-event-per-saved-post shape.
+		'metasync_google_index_submit_event',
 	];
 
 	/**
@@ -637,8 +639,13 @@ class Metasync_Activator
 				$options['general'] = array();
 			}
 
-			// Merge general settings
+			// Merge general settings. The Content Genius update-existing-content
+			// opt-in is a security setting that only an administrator on the
+			// settings screen may change, never an imported package.
 			foreach ($import_data['general_settings'] as $key => $value) {
+				if ($key === 'cg_update_existing_content') {
+					continue;
+				}
 				$options['general'][$key] = $value;
 			}
 		}

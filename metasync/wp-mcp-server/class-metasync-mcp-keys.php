@@ -37,6 +37,19 @@ class Metasync_MCP_Keys {
 	const LAST_USED_THROTTLE = 60;
 
 	/**
+	 * How long a revoked key row is kept before the admin-list sweep deletes it.
+	 *
+	 * The MCP auth-failure rate limiter exempts a revoked-but-known key
+	 * (mcp_key_revoked) from its failure bucket because the caller proved
+	 * possession of a real key and merely needs to rotate. Deleting the row
+	 * turns those retries into mcp_key_invalid, which is charged as a guess
+	 * and can lock the source IP out of the valid replacement key. The
+	 * retention window outlasts the limiter's escalation horizon so the row
+	 * is only deleted once no legitimate client can still be polling it.
+	 */
+	const REVOKED_RETENTION = DAY_IN_SECONDS;
+
+	/**
 	 * Allowed access levels.
 	 */
 	const ACCESS_READ  = 'read';
@@ -334,7 +347,10 @@ class Metasync_MCP_Keys {
 	}
 
 	/**
-	 * Revoke a key immediately.
+	 * Revoke a key immediately. The row is kept for REVOKED_RETENTION (hidden
+	 * from the admin list via its status) so retries with the revoked token
+	 * still resolve as mcp_key_revoked for the auth-failure rate limiter; the
+	 * admin-list sweep deletes the row once the retention window has passed.
 	 *
 	 * @param int $id Key row ID.
 	 * @return bool
@@ -415,7 +431,9 @@ class Metasync_MCP_Keys {
 	}
 
 	/**
-	 * All keys, newest first, for the admin list.
+	 * Non-revoked keys, newest first, for the admin list. Revoked rows are
+	 * hidden immediately; rows revoked longer than REVOKED_RETENTION ago are
+	 * swept (deleted) here.
 	 *
 	 * @return array
 	 */
@@ -424,7 +442,13 @@ class Metasync_MCP_Keys {
 
 		self::ensure_table();
 
-		$rows = $wpdb->get_results('SELECT * FROM ' . self::table_name() . ' ORDER BY created_at DESC, id DESC'); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared -- dedicated keys table, admin list read; table name cannot be a placeholder
+		$cutoff = gmdate('Y-m-d H:i:s', time() - self::REVOKED_RETENTION);
+		$wpdb->query($wpdb->prepare( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- dedicated keys table, retention sweep of long-revoked rows
+			'DELETE FROM ' . self::table_name() . " WHERE status = 'revoked' AND (revoked_at IS NULL OR revoked_at < %s)", // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- dedicated keys table; table name cannot be a placeholder
+			$cutoff
+		));
+
+		$rows = $wpdb->get_results($wpdb->prepare('SELECT * FROM ' . self::table_name() . ' WHERE status <> %s ORDER BY created_at DESC, id DESC', 'revoked')); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared -- dedicated keys table, non-revoked admin list; table name cannot be a placeholder
 		return is_array($rows) ? $rows : [];
 	}
 }

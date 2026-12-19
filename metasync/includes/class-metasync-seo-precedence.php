@@ -461,9 +461,10 @@ final class Metasync_Seo_Precedence
      * nothing for the object — which is the whole point of demoting rather than
      * dropping it.
      *
-     * Only the page title, meta description and focus keyword move. OG and
-     * social tags carry their own chains and are deliberately left alone for
-     * now.
+     * The page title, meta description, focus keyword and the four social
+     * title/description fields move. Social images have no OTTO tier, so they
+     * stay where they are. Social fields carry no persisted OTTO key; the
+     * rebuild anchors on the staging key alone for those.
      *
      * @param array<string,string> $chain       Ordered key => source, already filtered.
      * @param string               $field
@@ -478,12 +479,18 @@ final class Metasync_Seo_Precedence
             return $chain;
         }
 
-        // The fields the setting governs, as customer key => OTTO key pairs.
-        // Everything else — OG and social tags especially — keeps its chain.
+        // The fields the setting governs, as customer key => OTTO staging key.
+        // Social images have no OTTO tier and are not listed. Social text
+        // fields have no persisted OTTO key; persisted_key_for() returns ''
+        // for them and the anchor below falls back to the staging key.
         $moved = [
-            self::FIELD_TITLE         => [self::KEY_CUSTOM_TITLE, '_metasync_otto_title'],
-            self::FIELD_DESCRIPTION   => [self::KEY_CUSTOM_DESC, '_metasync_otto_description'],
-            self::FIELD_FOCUS_KEYWORD => [self::KEY_CUSTOM_KEYWORD, '_metasync_otto_keywords'],
+            self::FIELD_TITLE               => [self::KEY_CUSTOM_TITLE, '_metasync_otto_title'],
+            self::FIELD_DESCRIPTION         => [self::KEY_CUSTOM_DESC, '_metasync_otto_description'],
+            self::FIELD_FOCUS_KEYWORD       => [self::KEY_CUSTOM_KEYWORD, '_metasync_otto_keywords'],
+            self::FIELD_OG_TITLE            => ['_metasync_og_title', '_metasync_otto_og_title'],
+            self::FIELD_OG_DESCRIPTION      => ['_metasync_og_description', '_metasync_otto_og_description'],
+            self::FIELD_TWITTER_TITLE       => ['_metasync_twitter_title', '_metasync_otto_twitter_title'],
+            self::FIELD_TWITTER_DESCRIPTION => ['_metasync_twitter_description', '_metasync_otto_twitter_description'],
         ];
         if (!isset($moved[$field])) {
             return $chain;
@@ -522,8 +529,11 @@ final class Metasync_Seo_Precedence
         $custom_source = $chain[$custom_key];
         $rebuilt       = [];
 
+        // Social fields return '' from persisted_key_for(). array_key_exists()
+        // would then match a numeric 0 if one ever appeared, so only a real
+        // persisted key may join the anchor.
         $persisted_key = self::persisted_key_for($field);
-        $anchor_keys   = array_key_exists($persisted_key, $chain)
+        $anchor_keys   = ($persisted_key !== '' && array_key_exists($persisted_key, $chain))
             ? [$otto_key, $persisted_key]
             : [$otto_key];
 
@@ -839,12 +849,21 @@ final class Metasync_Seo_Precedence
 
         // The keyword needs the explicit map rather than the array_shift
         // fallback: under "prioritize OTTO" its customer key is no longer
-        // first in the chain, so shifting would drop the wrong tier.
+        // first in the chain, so shifting would drop the wrong tier. The
+        // social text fields are the same shape once the priority setting
+        // demotes them.
         if ($field === self::FIELD_FOCUS_KEYWORD) {
             return self::KEY_CUSTOM_KEYWORD;
         }
 
-        return '';
+        $social = [
+            self::FIELD_OG_TITLE            => '_metasync_og_title',
+            self::FIELD_OG_DESCRIPTION      => '_metasync_og_description',
+            self::FIELD_TWITTER_TITLE       => '_metasync_twitter_title',
+            self::FIELD_TWITTER_DESCRIPTION => '_metasync_twitter_description',
+        ];
+
+        return $social[$field] ?? '';
     }
 
     /**

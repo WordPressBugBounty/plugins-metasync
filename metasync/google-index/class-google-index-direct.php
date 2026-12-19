@@ -39,6 +39,24 @@ class Google_Index_Direct
      * Cache key for access token
      */
     private const TOKEN_CACHE_KEY = 'google_index_access_token';
+
+    /**
+     * Negative-cache key for token failures: while set, get_access_token()
+     * returns false without another blocking token round-trip.
+     */
+    private const TOKEN_FAILURE_CACHE_KEY = 'metasync_google_index_token_failure';
+
+    /**
+     * Transient prefix for recent per-URL submissions (quota de-duplication).
+     * Mirrors the IndexNow recent-submissions guard.
+     */
+    private const RECENT_SUBMISSION_PREFIX = 'metasync_gindex_recent_';
+
+    /**
+     * How long a successfully submitted URL counts as recently submitted.
+     */
+    private const RECENT_SUBMISSION_WINDOW = 600;
+
     
     /**
      * Get service account configuration from WordPress options
@@ -237,6 +255,99 @@ class Google_Index_Direct
     {
         return $this->index_url($url, 'status');
     }
+
+    /**
+     * Run a scheduled auto-submit for one post (cron callback).
+     *
+     * save_post defers Google submissions to this handler so the editor or
+     * REST write never blocks on the Indexing API. Every gate save_post
+     * checked is re-checked here because site state may have changed since
+     * the event was scheduled; when a check fails the event resolves
+     * silently and the next qualifying save schedules a fresh one.
+     *
+     * @param int $post_id Post ID scheduled for submission.
+     * @return void
+     */
+    public static function run_scheduled_submit($post_id)
+    {
+        // The cron callback can fire from a load path that has not pulled in
+        // the module's accessor helpers yet.
+        if (!function_exists('google_index_direct')) {
+            $init_path = __DIR__ . '/google-index-init.php';
+            if (!file_exists($init_path)) {
+                return;
+            }
+            require_once $init_path;
+        }
+
+        $instance = google_index_direct();
+        if (!$instance) {
+            return;
+        }
+
+        // Feature toggle may have been switched off since scheduling.
+        $seo_controls = Metasync::get_option('seo_controls');
+        if (empty($seo_controls['enable_googleinstantindex']) || $seo_controls['enable_googleinstantindex'] !== 'true') {
+            return;
+        }
+
+        $post = get_post($post_id);
+        if (!$post || $post->post_status !== 'publish') {
+            return;
+        }
+
+        $options = get_option('metasync_options_instant_indexing', ['post_types' => []]);
+        $post_types = isset($options['post_types']) && is_array($options['post_types']) ? $options['post_types'] : [];
+        if (!in_array($post->post_type, $post_types, true)) {
+            return;
+        }
+
+        $service_info = $instance->get_service_account_info();
+        if (isset($service_info['error'])) {
+            return;
+        }
+
+        $url = get_permalink($post_id);
+        if (!is_string($url) || '' === $url) {
+            return;
+        }
+
+        // One publish call per URL per window protects the daily quota.
+        if ($instance->is_duplicate_submission($url)) {
+            return;
+        }
+
+        $result = $instance->index_post((int) $post_id, $post->post_type, 'update');
+
+        if (!empty($result['success'])) {
+            $instance->record_submission($url);
+        }
+    }
+
+    /**
+     * Check whether a URL was submitted recently enough to be skipped.
+     *
+     * Applies to the scheduled auto-submit path only — manual submissions
+     * stay immediate.
+     *
+     * @param string $url URL to check.
+     * @return bool True when the URL was submitted within the window.
+     */
+    private function is_duplicate_submission($url)
+    {
+        return (bool) get_transient(self::RECENT_SUBMISSION_PREFIX . md5($url));
+    }
+
+    /**
+     * Record a successful submission so repeat fires inside the window skip it.
+     *
+     * @param string $url URL that was submitted.
+     * @return void
+     */
+    private function record_submission($url)
+    {
+        set_transient(self::RECENT_SUBMISSION_PREFIX . md5($url), time(), self::RECENT_SUBMISSION_WINDOW);
+    }
     
     /**
      * Call Google Indexing API directly
@@ -413,7 +524,16 @@ class Google_Index_Direct
         if ($cached_token) {
             return $cached_token;
         }
-        
+
+        // Negative cache: a recent token failure means another blocking
+        // 30-second round-trip would fail the same way, so auto-submits (and
+        // every other token consumer) skip straight to false for 5 minutes.
+        // Saving new credentials or clear_token_cache() clears this
+        // immediately, so fixed credentials are honored on the next call.
+        if (get_transient(self::TOKEN_FAILURE_CACHE_KEY)) {
+            return false;
+        }
+
         // Generate new token
         $jwt_token = $this->create_jwt_token();
         if (!$jwt_token) {
@@ -449,12 +569,14 @@ class Google_Index_Direct
             }
             
             error_log('MetaSync Google Index: Failed to get access token - ' . $response->get_error_message()); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- genuine failure path, bounded, no secrets
+            set_transient(self::TOKEN_FAILURE_CACHE_KEY, 1, 5 * MINUTE_IN_SECONDS);
             return false;
         }
 
         $body = json_decode(wp_remote_retrieve_body($response), true);
         if (!isset($body['access_token'])) {
             error_log('MetaSync Google Index: No access token in response'); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- genuine failure path, bounded, no secrets
+            set_transient(self::TOKEN_FAILURE_CACHE_KEY, 1, 5 * MINUTE_IN_SECONDS);
             return false;
         }
         
@@ -576,9 +698,15 @@ class Google_Index_Direct
      */
     public function test_connection()
     {
+        // A diagnostic must actually test: a recent background token failure
+        // must not make this report the credentials as broken when Google was
+        // merely unreachable for a moment. Drop the failure cache so the
+        // token_test below performs one real round-trip.
+        $this->clear_token_failure_cache();
+
         // Test with site homepage
         $homepage_url = get_home_url();
-        
+
         return [
             'homepage_test' => $this->get_url_status($homepage_url),
             'token_test' => [
@@ -588,13 +716,35 @@ class Google_Index_Direct
             'credentials_test' => $this->get_credentials_test_data()
         ];
     }
+
+    /**
+     * Drop the token-failure negative cache.
+     *
+     * Called by deliberate, user-initiated actions (the Test Connection
+     * diagnostic, the Google Index console submit, the instant-indexing MCP
+     * tools) so one attempt is always made on demand: a background auto-submit
+     * token failure 30 seconds ago must not fail-fast a manual submit with a
+     * misattributed "credentials broken" error. The scheduled auto-submit path
+     * never calls this, so its retry-storm protection is unchanged.
+     *
+     * @return void
+     */
+    public function clear_token_failure_cache()
+    {
+        delete_transient(self::TOKEN_FAILURE_CACHE_KEY);
+    }
     
     /**
      * Clear cached access token
+     *
+     * Also drops the token-failure negative cache so freshly fixed (or newly
+     * saved) credentials are retried immediately instead of after the
+     * failure window — save_service_account_config() routes through here.
      */
     public function clear_token_cache()
     {
         delete_transient(self::TOKEN_CACHE_KEY);
+        delete_transient(self::TOKEN_FAILURE_CACHE_KEY);
     }
     
     /**

@@ -540,6 +540,27 @@
 	flex: 0 1 auto;
 }
 
+/* WP-1166: the wrapped pagination row overflowed the fixed-height bar (core .tablenav height: 30px) onto the table header. */
+.wrap .metasync-seo-health-list-wrap .tablenav.top,
+.wrap .metasync-seo-health-list-wrap .tablenav.bottom {
+	height: auto !important;
+	max-height: none !important;
+	align-content: center !important;
+	row-gap: 10px !important;
+	margin-top: 0 !important;
+	margin-bottom: 16px !important;
+}
+
+.wrap .metasync-seo-health-list-wrap .tablenav .tablenav-pages {
+	position: static !important;
+	margin: 0 0 0 auto !important;
+	height: auto !important;
+}
+
+.wrap .metasync-seo-health-list-wrap .tablenav br.clear {
+	display: none !important;
+}
+
 @media (max-width: 782px) {
 	.metasync-health-toolbar {
 		align-items: stretch;

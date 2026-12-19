@@ -873,8 +873,9 @@ class Metasync_Settings_Registration
         #
         # This only re-orders what RENDERS. Nothing is written to or deleted
         # from the stored post meta, so unchecking it restores the custom value
-        # untouched. Applies to the SEO title, meta description and focus
-        # keyword.
+        # untouched. Applies to the SEO title, meta description, focus keyword
+        # and the Open Graph / Twitter title and description. Social images
+        # are not included.
         add_settings_field(
             'seo_priority',
             'SEO Meta Priority',
@@ -891,7 +892,7 @@ class Metasync_Settings_Registration
                     esc_html($whitelabel_otto_name)
                 );
                 printf(
-                    '<p class="description" id="seo_priority_description"><strong>Off:</strong> Your custom SEO title, description and focus keyword — the values you edit on the post/page edit screen — appear first; %1$s fills in only where you have no value.<br><strong>On:</strong> Approved %1$s values appear first; your custom values remain the fallback.<br><span class="metasync-seo-priority-note">Your saved values are never deleted or overwritten.</span></p>',
+                    '<p class="description" id="seo_priority_description"><strong>Off:</strong> Your custom SEO title, description, focus keyword and social (Open Graph / Twitter) title and description — the values you edit on the post/page edit screen — appear first; %1$s fills in only where you have no value.<br><strong>On:</strong> Approved %1$s values appear first; your custom values remain the fallback.<br><span class="metasync-seo-priority-note">Your saved values are never deleted or overwritten.</span></p>',
                     esc_html($whitelabel_otto_name)
                 );
                 echo '</div>';
@@ -974,6 +975,12 @@ class Metasync_Settings_Registration
                 'metasync_compat_toggles'
             );
         }
+
+        # The Buffer Compatibility Limit (otto_max_buffer_level) lives with
+        # the other execution settings on the Advanced page (see
+        # Metasync_Settings_Fields::render_execution_settings_section and
+        # ajax_save_execution_settings), not on this compatibility page: it is
+        # an execution parameter any stack can need, not a per-plugin toggle.
 
         # BookingPress front-end session compatibility toggle.
         # Only registered when BookingPress is actually present on the site:
@@ -1430,6 +1437,31 @@ class Metasync_Settings_Registration
                     A role with no users cannot be saved. If a saved role later loses its last user, the user sync pauses instead of sending other users, and the site stays connected.
                 </p>
                 <?php
+            },
+            $page_slug . '_general',
+            $SECTION_METASYNC
+        );
+
+        # Update an existing page or post when a published article's URL matches it
+        add_settings_field(
+            'cg_update_existing_content',
+            'Update Existing Pages When the URL Matches',
+            function() use ($option_key) {
+                $enabled = self::stored_cg_update_opt_in(Metasync::get_option());
+                $can_change = current_user_can('manage_options');
+                printf(
+                    '<input type="checkbox" id="cg_update_existing_content" name="%s[general][cg_update_existing_content]" value="1" %s %s />',
+                    esc_attr($option_key),
+                    $enabled ? 'checked' : '',
+                    $can_change ? '' : 'disabled'
+                );
+                if (!$can_change) {
+                    echo '<span class="description"> Only a site administrator can change this setting.</span><br />';
+                }
+                printf(
+                    '<span class="description"> If an article published from %1$s has the same URL as a page or post already on this site, update that page or post with the new content. Turn this on if updating an article you already published is being refused. Without it, %1$s can only update pages and posts that the plugin created itself.</span>',
+                    esc_html(Metasync::get_effective_plugin_name())
+                );
             },
             $page_slug . '_general',
             $SECTION_METASYNC
@@ -2598,6 +2630,21 @@ class Metasync_Settings_Registration
     }
 
     /**
+     * Stored value of the "Update Existing Pages When the URL Matches"
+     * opt-in as a strict bool (anything but a true-ish value is off).
+     *
+     * @param array $stored_option The stored metasync_options array.
+     * @return bool
+     */
+    private static function stored_cg_update_opt_in($stored_option)
+    {
+        $general = (isset($stored_option['general']) && is_array($stored_option['general']))
+            ? $stored_option['general']
+            : array();
+        return filter_var($general['cg_update_existing_content'] ?? false, FILTER_VALIDATE_BOOLEAN);
+    }
+
+    /**
      * Sanitize each setting field as needed.
      *
      * Formerly Metasync_Admin::sanitize().
@@ -2709,6 +2756,7 @@ class Metasync_Settings_Registration
                 'disable_language_alternates_metabox',
                 'disable_seo_metabox',
                 'open_external_links',
+                'cg_update_existing_content',
                 // Consent switch for writing into other SEO plugins. Absent from
                 // the POST means unchecked, which must resolve to off — a
                 // permanent write into another plugin's data is never inferred.
@@ -2716,6 +2764,13 @@ class Metasync_Settings_Registration
             ];
 
             foreach ($checkbox_fields as $field) {
+                if ($field === 'cg_update_existing_content' && !current_user_can('manage_options')) {
+                    // Administrator-only: it widens what the sync API key may
+                    // change. A plugin-access role, or a write with no user at
+                    // all (cron, heartbeat), keeps the stored value.
+                    $new_input['general'][$field] = self::stored_cg_update_opt_in($stored_option);
+                    continue;
+                }
                 if (isset($input['general'][$field])) {
                     $new_input['general'][$field] = filter_var($input['general'][$field], FILTER_VALIDATE_BOOLEAN);
                 } else {
@@ -3647,7 +3702,7 @@ class Metasync_Settings_Registration
             'white_label_plugin_author_uri', 'white_label_plugin_uri'
         ];
 
-        $bool_fields = ['otto_disable_on_loggedin', 'otto_disable_preview_button', 'otto_disable_for_bots' , 'hide_dashboard_framework', 'show_admin_bar_status','disable_common_robots_metabox', 'disable_advance_robots_metabox', 'disable_redirection_metabox', 'disable_canonical_metabox', 'disable_social_opengraph_metabox', 'disable_schema_markup_metabox', 'disable_language_alternates_metabox', 'disable_seo_metabox', 'open_external_links', Metasync_Seo_Backup::CONSENT_OPTION_KEY];
+        $bool_fields = ['otto_disable_on_loggedin', 'otto_disable_preview_button', 'otto_disable_for_bots' , 'hide_dashboard_framework', 'show_admin_bar_status','disable_common_robots_metabox', 'disable_advance_robots_metabox', 'disable_redirection_metabox', 'disable_canonical_metabox', 'disable_social_opengraph_metabox', 'disable_schema_markup_metabox', 'disable_language_alternates_metabox', 'disable_seo_metabox', 'open_external_links', 'cg_update_existing_content', Metasync_Seo_Backup::CONSENT_OPTION_KEY];
 
         $url_fields = ['white_label_plugin_author_uri', 'white_label_plugin_uri'];
 
@@ -3791,6 +3846,10 @@ class Metasync_Settings_Registration
 
         if ($general_tab_submitted) {
             foreach ($bool_fields as $field) {
+                if ($field === 'cg_update_existing_content' && !current_user_can('manage_options')) {
+                    // Administrator-only (see sanitize()): leave the stored value alone.
+                    continue;
+                }
                 if (isset($_POST['metasync_options']['general'][$field])) {
                     $metasync_options['general'][$field] = filter_var(wp_unslash($_POST['metasync_options']['general'][$field]), FILTER_VALIDATE_BOOLEAN);
                 }else {
@@ -4616,7 +4675,13 @@ class Metasync_Settings_Registration
             'action_scheduler_batches' => isset($_POST['action_scheduler_batches']) ? absint($_POST['action_scheduler_batches']) : 1,
             'otto_rate_limit' => isset($_POST['otto_rate_limit']) ? absint($_POST['otto_rate_limit']) : 10,
             'otto_cache_ttl' => isset($existing_settings['otto_cache_ttl']) ? absint($existing_settings['otto_cache_ttl']) : 30,
-            'queue_cleanup_days' => isset($_POST['queue_cleanup_days']) ? absint($_POST['queue_cleanup_days']) : 31
+            'queue_cleanup_days' => isset($_POST['queue_cleanup_days']) ? absint($_POST['queue_cleanup_days']) : 31,
+            // Preserved from storage when the posted form predates this field;
+            // an explicitly emptied field means "back to default", not the
+            // most aggressive cutoff.
+            'otto_max_buffer_level' => isset($_POST['otto_max_buffer_level'])
+                ? (($_POST['otto_max_buffer_level'] === '') ? 5 : absint($_POST['otto_max_buffer_level']))
+                : (isset($existing_settings['otto_max_buffer_level']) ? absint($existing_settings['otto_max_buffer_level']) : 5)
         );
 
         $server_limits = Metasync_Settings_Fields::instance()->get_server_limits();
@@ -4666,6 +4731,11 @@ class Metasync_Settings_Registration
 
         if ($settings['queue_cleanup_days'] < 7 || $settings['queue_cleanup_days'] > 90) {
             wp_send_json_error(array('message' => 'Queue Auto-Cleanup Days must be between 7 and 90 days.'));
+            return;
+        }
+
+        if ($settings['otto_max_buffer_level'] < 1 || $settings['otto_max_buffer_level'] > 20) {
+            wp_send_json_error(array('message' => 'Buffer Compatibility Limit must be between 1 and 20.'));
             return;
         }
 

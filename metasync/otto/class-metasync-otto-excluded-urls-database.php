@@ -214,6 +214,174 @@ class Metasync_Otto_Excluded_URLs_Database
 	}
 
 	/**
+	 * Build the URL of the current request, for exclusion matching.
+	 *
+	 * Single source of truth for both the visitor render gate
+	 * (metasync_start_otto() in otto/otto_pixel.php) and the posts-list indicator
+	 * (Metasync_Otto_Frontend_Toolbar::get_exclusion_test_url()), which must weigh
+	 * the same URL or the indicator claims OTTO is off on a page OTTO just rendered.
+	 *
+	 * Deriving it as home_url( <REQUEST_URI path> ) — the old way — is wrong twice:
+	 *
+	 *  - On a subdirectory install REQUEST_URI already carries the site path
+	 *    (/blog/about/), and home_url() prepends the path again
+	 *    (https://example.com/blog/blog/about/), so exact and starts-with
+	 *    exclusions can never match what was actually requested.
+	 *  - sanitize_text_field() strips every %XX percent-encoded octet, so
+	 *    /caf%C3%A9-menu/ and /caf-menu/ collapse to the same URL and an exclusion
+	 *    for one page also excludes the other.
+	 *
+	 * So the origin (scheme, host, port) is taken from home_url('/'), which already
+	 * follows is_ssl(), and the RAW request path is appended unchanged; only
+	 * control characters and whitespace are removed from the path — that is the
+	 * injection-shaped input sanitize_text_field() used to remove, minus its
+	 * percent-octet stripping. The value is only ever compared against stored
+	 * patterns, never printed, so the encoding must survive verbatim.
+	 *
+	 * @return string The current request URL, or an empty string when it cannot
+	 *                be derived (caller treats that as "cannot match").
+	 */
+	public static function current_request_url()
+	{
+		$home = wp_parse_url(home_url('/'));
+		if (!is_array($home) || empty($home['host'])) {
+			return '';
+		}
+
+		$path = strtok((string) wp_unslash($_SERVER['REQUEST_URI'] ?? ''), '?#');
+		// strtok() returns false (never '') for an empty input, so a plain
+		// is_string() check covers both "no REQUEST_URI" and "nothing to tokenize".
+		if (!is_string($path)) {
+			$path = '/';
+		}
+		// A raw request path never legitimately contains control characters or
+		// whitespace (browsers percent-encode both), so strip rather than decode.
+		$path = preg_replace('/[\x00-\x20\x7F]/', '', $path);
+		if (!is_string($path) || $path === '') {
+			$path = '/';
+		}
+
+		$origin = (!empty($home['scheme']) ? $home['scheme'] : 'http') . '://' . $home['host'];
+		if (!empty($home['port'])) {
+			$origin .= ':' . $home['port'];
+		}
+
+		return $origin . '/' . ltrim($path, '/');
+	}
+
+	/**
+	 * Clean an exclusion pattern as submitted by an operator, for storage.
+	 *
+	 * sanitize_text_field() cannot be used here: it strips %XX percent-encoded
+	 * octets, so /caf%C3%A9-menu/ was stored as /caf-menu/ — the exclusion then
+	 * matched a different page than the one the operator named, and adding the
+	 * encoded URL as its own exclusion was rejected as a duplicate of the stripped
+	 * row. The stored value is compared and escaped on output, never printed raw,
+	 * so tags and control characters are removed but percent-encoding is kept.
+	 * Internal whitespace survives, because a regex pattern may contain it.
+	 *
+	 * @param string $raw Pattern as submitted.
+	 * @return string Cleaned pattern.
+	 */
+	public static function sanitize_url_pattern($raw)
+	{
+		$raw = wp_strip_all_tags((string) $raw);
+		$raw = preg_replace('/[\x00-\x1F\x7F]/', '', $raw);
+
+		return trim((string) $raw);
+	}
+
+	/**
+	 * Alternate forms of a URL to weigh against stored exclusion patterns.
+	 *
+	 * The raw URL (current_request_url(), or a permalink an admin-context
+	 * caller passes) is always weighed first by
+	 * metasync_is_otto_url_manually_excluded(); the forms below are consulted
+	 * only after it matches nothing. Three shapes of stored row need them:
+	 *
+	 *  - DECODED paste: browsers show an encoded slug (/caf%C3%A9-menu/)
+	 *    decoded in the address bar, so an operator pasting from there submits
+	 *    raw UTF-8. PHP decodes the form body, so that value reaches the
+	 *    sanitizer with no %XX octets at all and is stored verbatim — while the
+	 *    visitor request keeps its raw encoding. Without the decoded candidate
+	 *    that row can never match.
+	 *  - Legacy rows, stripped: rows added before this fix were written through
+	 *    sanitize_text_field(), which strips every %XX octet when the operator
+	 *    pasted the encoded form — /caf%C3%A9-menu/ was stored as /caf-menu/,
+	 *    and on a root install it worked, because the old render gate derived
+	 *    its comparison URL through the same stripper. Without the stripped
+	 *    candidate those rows silently stop matching when the gate starts
+	 *    weighing the raw URL, silently un-silencing the excluded page.
+	 *  - Legacy rows, doubled: on subdirectory installs home_url(path) doubled
+	 *    the site path, so the old gate weighed /blog/blog/about/. Operators
+	 *    who found that by trial and error stored the doubled URL, and those
+	 *    rows match nothing now without the doubled candidate.
+	 *
+	 * Every candidate is built FROM the passed URL (never from REQUEST_URI, so
+	 * admin-context callers that pass a permalink work too), so a fresh row
+	 * always matches on its own terms first. The legacy stripping is lossy, so
+	 * a legacy row can still cross-match a different page (a stored caf-menu
+	 * row also catches a caf%C3%A9-menu request) — that is the pre-fix behavior
+	 * those rows always had. Note the cross-match runs off the REQUEST-side
+	 * candidate, so it applies to any row whose text equals the stripped
+	 * request URL, including a fresh ASCII row; it is permanent while such a
+	 * row exists (re-adding the row does not end it) and only disappears when
+	 * the exclusion is stored for the exact encoded URL.
+	 *
+	 * @param string $url URL to alternate-form, already trailing-slash trimmed.
+	 * @return string[] Alternate forms in weigh order; empty when none apply.
+	 */
+	public static function url_match_candidates($url)
+	{
+		$url = rtrim(trim((string) $url), '/');
+		$candidates = [];
+
+		// Form 1: percent-decoded, as a decoded address-bar paste is stored.
+		$decoded = rtrim(trim((string) rawurldecode($url)), '/');
+		if ($decoded !== '' && $decoded !== $url) {
+			$candidates[] = $decoded;
+		}
+
+		// Form 2 (legacy): percent-octets stripped, as sanitize_text_field()
+		// left pre-fix rows that were pasted encoded. The regex is applied
+		// directly rather than by calling sanitize_text_field() so the
+		// transformation is exactly one thing (core's %-octet strip) and cannot
+		// pick up unrelated sanitizer drift; every other input this helper sees
+		// is already a clean URL.
+		$stripped = rtrim(trim(preg_replace('/%[a-f0-9]{2}/i', '', $url)), '/');
+		if ($stripped !== '' && $stripped !== $url && !in_array($stripped, $candidates, true)) {
+			$candidates[] = $stripped;
+		}
+
+		// Form 3 (legacy): the site path doubled AND percent-octets stripped,
+		// as home_url(sanitize_text_field(REQUEST_URI)) built it on subdirectory
+		// installs (the sanitizer stripped octets before home_url() saw the
+		// path, so the doubled form legacy rows hold is also stripped). The
+		// exact-home-path case is included: pre-fix, the site homepage of a
+		// subdirectory install was weighed as https://example.com/blog/blog/,
+		// so the doubled workaround row an operator stored for it is exactly
+		// that, and it must keep matching.
+		$home = wp_parse_url(home_url('/'));
+		$parts = wp_parse_url($url);
+		if (is_array($home) && !empty($home['path']) && is_array($parts) && !empty($parts['host']) && !empty($parts['path'])) {
+			$home_path = trim($home['path'], '/');
+			$is_home_path = $parts['path'] === '/' . $home_path;
+			if ($home_path !== '' && ($is_home_path || strpos($parts['path'], '/' . $home_path . '/') === 0)) {
+				$origin = (!empty($parts['scheme']) ? $parts['scheme'] : 'http') . '://' . $parts['host'];
+				if (!empty($parts['port'])) {
+					$origin .= ':' . $parts['port'];
+				}
+				$doubled = rtrim($origin . '/' . $home_path . preg_replace('/%[a-f0-9]{2}/i', '', $parts['path']), '/');
+				if ($doubled !== $url && !in_array($doubled, $candidates, true)) {
+					$candidates[] = $doubled;
+				}
+			}
+		}
+
+		return $candidates;
+	}
+
+	/**
 	 * Match a URL against a single exclusion pattern.
 	 *
 	 * Single source of truth for exclusion matching. Both the queue/SEO-write path
@@ -365,7 +533,16 @@ class Metasync_Otto_Excluded_URLs_Database
 	 * Add a new excluded URL
 	 *
 	 * @param array $args URL data to insert
-	 * @return bool|string True on success, false on failure, 'duplicate' if already exists, 'reactivated' if inactive entry was reactivated
+	 * A manual request (auto_excluded empty) that matches an existing auto-excluded row
+	 * converts that row to a manual exclusion (auto_excluded = 0, recheck_after = NULL,
+	 * is_permanent = 0, status = active) so it is honoured on the render path and survives
+	 * the 404 webhook / recheck cron cleanup, which only ever delete auto-excluded rows.
+	 *
+	 * @param array $args URL data to insert
+	 * @return bool|string True on success, false on failure, 'duplicate' if already exists
+	 *                     (manual→anything active, auto→auto active), 'reactivated' if an inactive
+	 *                     entry was reactivated, 'promoted' if an auto-excluded entry was converted
+	 *                     to a manual exclusion
 	 */
 	public function add($args)
 	{
@@ -405,12 +582,33 @@ class Metasync_Otto_Excluded_URLs_Database
 		// Check for duplicate URL pattern with same type
 		$table_name = $this->get_table_name();
 		$existing = $wpdb->get_row($wpdb->prepare( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- custom-table repository — no WordPress API exists for plugin tables; the render-path read is transient-cached with invalidation on every write
-			"SELECT id, status FROM `{$wpdb->prefix}metasync_otto_excluded_urls` WHERE TRIM(TRAILING '/' FROM url_pattern) = %s AND pattern_type = %s",
+			"SELECT id, status, auto_excluded FROM `{$wpdb->prefix}metasync_otto_excluded_urls` WHERE TRIM(TRAILING '/' FROM url_pattern) = %s AND pattern_type = %s",
 			$normalized_pattern,
 			$args['pattern_type']
 		));
 
 		if ($existing) {
+
+			$is_manual_request = empty($args['auto_excluded']);
+
+			// A manual exclusion over an auto-excluded row (active or inactive) promotes the
+			// row to manual. Otherwise the render path (manual rows only) keeps serving OTTO and
+			// the auto row is later deleted by the 404 webhook or the recheck cron.
+			if ($is_manual_request && !empty($existing->auto_excluded)) {
+				$wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- custom-table repository — no WordPress API exists for plugin tables; the render-path read is transient-cached with invalidation on every write
+					$table_name,
+					[
+						'auto_excluded' => 0,
+						'recheck_after' => null,
+						'is_permanent'  => 0,
+						'status'        => 'active',
+						'description'   => $args['description'],
+					],
+					['id' => $existing->id]
+				);
+				$this->clear_cache();
+				return 'promoted';
+			}
 
 			// If existing entry is inactive, reactivate it instead of creating duplicate
 			if ($existing->status === 'inactive') {

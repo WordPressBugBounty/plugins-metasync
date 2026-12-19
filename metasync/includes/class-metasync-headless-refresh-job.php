@@ -360,6 +360,16 @@ class Metasync_Headless_Refresh_Job
      * @param int      $offset     Pagination offset into the stale-object list.
      * @param int|null $batch_size Objects to process. Defaults to get_batch_size().
      * @return array{processed:int,refreshed:int,skipped:int,failed:int,next_offset:int|null}
+     *                             next_offset is an offset into the stale list
+     *                             as it stands AFTER this batch ran: every
+     *                             processed object that was stamped as checked
+     *                             has already left the list, so only the
+     *                             still-stale ones the batch left behind (open
+     *                             breaker, held lock, spent rate budget) count
+     *                             towards it. A full batch that stamped
+     *                             everything therefore repeats the same offset
+     *                             — the list shrank by the batch, so that
+     *                             offset now points at the next unseen chunk.
      */
     public static function run_batch($offset = 0, $batch_size = null)
     {
@@ -389,6 +399,8 @@ class Metasync_Headless_Refresh_Job
 
         $candidates = static::collect_candidates($batch_size, $offset);
 
+        $still_stale = 0;
+
         foreach ($candidates as $candidate) {
             $result['processed']++;
 
@@ -404,9 +416,21 @@ class Metasync_Headless_Refresh_Job
             }
 
             $result[$outcome]++;
+
+            # Count the object for next_offset only if it is STILL stale after
+            # the attempt. Checking the stored marker (rather than mapping
+            # outcome names) stays correct if an outcome later starts or stops
+            # stamping: stamped objects have left the stale list the offset
+            # indexes into, so counting them would skip that many stale
+            # objects on the next call; unstamped ones (breaker open, lock
+            # held, rate limited) stay in place and must be advanced past so
+            # a walk cannot loop on them for ever.
+            if (static::is_stale($candidate['type'], $candidate['id'], $candidate['taxonomy'])) {
+                $still_stale++;
+            }
         }
 
-        $result['next_offset'] = count($candidates) < $batch_size ? null : ($offset + count($candidates));
+        $result['next_offset'] = count($candidates) < $batch_size ? null : ($offset + $still_stale);
 
         return $result;
     }

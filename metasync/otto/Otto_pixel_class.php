@@ -625,8 +625,13 @@ Class Metasync_otto_pixel{
             # cached, using the same mechanism as the deliberate skips above rather than a
             # second, competing one: it reconciles existing directives, keeps logged-in
             # responses fully no-store, and never grants caching nothing had granted.
+            # A noindex-guard decline is labelled precisely so gated-site reports do not
+            # read as broken loopbacks.
+            $fail_reason = Metasync_Otto_Render_Strategy::http_fetch_declined_noindex()
+                ? 'NOINDEX_MISMATCH'
+                : 'HTTP_FETCH_FAILED';
             if (function_exists('metasync_otto_limit_response_cache')) {
-                metasync_otto_limit_response_cache('HTTP_FETCH_FAILED');
+                metasync_otto_limit_response_cache($fail_reason);
             }
             return false;
         }

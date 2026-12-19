@@ -899,8 +899,22 @@ function metasync_start_otto(){
     # NOTE: auto-exclusions (false-positive 404 detections) are intentionally NOT checked
     # here — they must not block OTTO rendering. Use metasync_is_otto_url_excluded() only
     # in the webhook handler where we gate SEO meta writes.
-    $request_uri = sanitize_text_field(wp_unslash($_SERVER['REQUEST_URI'] ?? ''));
-    $current_url = home_url(strtok($request_uri, '?') ?: $request_uri);
+    #
+    # The URL is derived by the shared helper on the database class:
+    # home_url(<request path>) doubles the subdirectory on subdirectory installs
+    # and sanitize_text_field() strips %XX octets, either of which silently breaks
+    # exact/starts-with exclusions. metasync_otto_class_provides() rather than a
+    # bare static call: during a plugin update an opcache can hold an older copy
+    # of the class without the helper, and an unguarded call would white-screen
+    # every page view.
+    if (metasync_otto_class_provides('Metasync_Otto_Excluded_URLs_Database', 'current_request_url')) {
+        $current_url = Metasync_Otto_Excluded_URLs_Database::current_request_url();
+    } else {
+        # Upgrade window: derive the URL the way the previous release did (wrong
+        # on subdirectory installs, wrong for encoded URLs) rather than fatal.
+        $request_uri = sanitize_text_field(wp_unslash($_SERVER['REQUEST_URI'] ?? ''));
+        $current_url = home_url(strtok($request_uri, '?') ?: $request_uri);
+    }
     if (metasync_is_otto_url_manually_excluded($current_url)) {
         return;
     }
@@ -911,7 +925,7 @@ function metasync_start_otto(){
     # X-MetaSync-OTTO-Cache: API_ERROR / X-MetaSync-OTTO-Method: NONE headers
     # onto otherwise-healthy sitemap responses and causes false-alarm bug
     # reports from customers.
-    $request_path = strtok($request_uri, '?');
+    $request_path = strtok(wp_unslash($_SERVER['REQUEST_URI'] ?? ''), '?');
     if ($request_path && preg_match('#\.xml$#i', $request_path)) {
         return;
     }
@@ -3003,6 +3017,31 @@ function metasync_is_otto_url_manually_excluded($url)
             # because a regex must keep the trailing slash that closes its delimiters.
             if (Metasync_Otto_Excluded_URLs_Database::pattern_matches($url_normalized, $excluded->url_pattern, $excluded->pattern_type)) {
                 return true;
+            }
+        }
+
+        # Alternate-form fallback, consulted only AFTER the raw URL matched
+        # nothing so a fresh row always matches on its own terms first:
+        #   - the decoded form, so an exclusion pasted decoded from the
+        #     browser address bar (raw UTF-8, no %XX octets) still matches the
+        #     raw-encoded request URL;
+        #   - legacy rows created before the URL-derivation fix were stored
+        #     (and weighed) through sanitize_text_field()/home_url(path), so
+        #     they hold a mangled form of the page URL - percent-octets
+        #     stripped, or the site path doubled on subdirectory installs.
+        #     Without the legacy forms those exclusions silently stop working
+        #     the moment this gate starts weighing the raw URL, and OTTO
+        #     resumes rewriting pages the operator explicitly silenced.
+        #     Re-adding an exclusion stores the raw URL and makes the row
+        #     exact again. Plain root-install ASCII URLs get no alternates and
+        #     behave exactly as before.
+        if (metasync_otto_class_provides('Metasync_Otto_Excluded_URLs_Database', 'url_match_candidates')) {
+            foreach (Metasync_Otto_Excluded_URLs_Database::url_match_candidates($url_normalized) as $candidate_url) {
+                foreach ($records as $excluded) {
+                    if (Metasync_Otto_Excluded_URLs_Database::pattern_matches($candidate_url, $excluded->url_pattern, $excluded->pattern_type)) {
+                        return true;
+                    }
+                }
             }
         }
         return false;

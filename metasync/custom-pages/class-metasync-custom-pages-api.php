@@ -365,7 +365,14 @@ class Metasync_Custom_Pages_API
 		// Store HTML content
 		if (!empty($params['html_content'])) {
 			// No sanitization for HTML content - admin users are trusted
-			update_post_meta($page_id, Metasync_Custom_Pages::META_HTML_CONTENT, wp_unslash($params['html_content']));
+			$stored_ok = Metasync_Custom_Pages::store_post_meta_exact($page_id, Metasync_Custom_Pages::META_HTML_CONTENT, $params['html_content']);
+			if (!$stored_ok) {
+				return new WP_Error(
+					'html_store_failed',
+					'The HTML content could not be stored reliably. Retry shortly.',
+					array('status' => 500)
+				);
+			}
 		}
 
 		// Store filename if provided
@@ -458,7 +465,25 @@ class Metasync_Custom_Pages_API
 
 		// Update HTML content if provided
 		if (isset($params['html_content'])) {
-			update_post_meta($page_id, Metasync_Custom_Pages::META_HTML_CONTENT, wp_unslash($params['html_content']));
+			// Share the per-page advisory lock with the visual editor and the
+			// metabox writer so a concurrent editor save cannot interleave.
+			$lock_name = Metasync_Custom_Pages::acquire_html_save_lock($page_id);
+			if ('' === $lock_name) {
+				return new WP_Error(
+					'html_save_locked',
+					'Another HTML save is in progress for this page. Retry shortly.',
+					array('status' => 409)
+				);
+			}
+			$stored_ok = Metasync_Custom_Pages::store_post_meta_exact($page_id, Metasync_Custom_Pages::META_HTML_CONTENT, $params['html_content']);
+			Metasync_Custom_Pages::release_html_save_lock($lock_name);
+			if (!$stored_ok) {
+				return new WP_Error(
+					'html_store_failed',
+					'The HTML content could not be stored reliably. Retry shortly.',
+					array('status' => 500)
+				);
+			}
 		}
 
 		// Update raw HTML mode if provided
@@ -1933,8 +1958,27 @@ class Metasync_Custom_Pages_API
 			update_post_meta($page_id, Metasync_Custom_Pages::META_LPS_PROJECT_REF, $external_ref);
 		}
 		update_post_meta($page_id, Metasync_Custom_Pages::META_HTML_ENABLED, '1');
-		update_post_meta($page_id, Metasync_Custom_Pages::META_HTML_CONTENT, wp_unslash($html));
+		// Re-imports update an existing page's HTML; share the per-page lock
+		// so a concurrent editor or metabox save cannot interleave. New pages
+		// acquire it instantly (nothing else knows the ID yet).
+		$lock_name = Metasync_Custom_Pages::acquire_html_save_lock($page_id);
+		if ('' === $lock_name) {
+			return new WP_Error(
+				'html_save_locked',
+				'Another HTML save is in progress for this page. Retry shortly.',
+				array('status' => 409)
+			);
+		}
+		$stored_ok = Metasync_Custom_Pages::store_post_meta_exact($page_id, Metasync_Custom_Pages::META_HTML_CONTENT, $html);
 		update_post_meta($page_id, Metasync_Custom_Pages::META_HTML_FILENAME, 'index.html');
+		Metasync_Custom_Pages::release_html_save_lock($lock_name);
+		if (!$stored_ok) {
+			return new WP_Error(
+				'html_store_failed',
+				'The HTML content could not be stored reliably. Retry shortly.',
+				array('status' => 500)
+			);
+		}
 
 		wp_cache_delete($page_id, 'posts');
 		wp_cache_delete($page_id, 'post_meta');
@@ -2326,8 +2370,20 @@ class Metasync_Custom_Pages_API
 					update_post_meta($home_id, Metasync_Custom_Pages::META_LPS_PROJECT_REF, $external_ref);
 				}
 				update_post_meta($home_id, Metasync_Custom_Pages::META_HTML_ENABLED, '1');
-				update_post_meta($home_id, Metasync_Custom_Pages::META_HTML_CONTENT, wp_unslash($html));
+				// Share the per-page lock; a re-import of the home page races
+				// any concurrent editor or metabox save of the same page.
+				$home_lock = Metasync_Custom_Pages::acquire_html_save_lock($home_id);
+				if ('' === $home_lock) {
+					$failed[] = array('slug' => 'home', 'code' => 'html_save_locked', 'message' => 'Another HTML save is in progress for the home page. Retry shortly.');
+					continue;
+				}
+				$stored_ok = Metasync_Custom_Pages::store_post_meta_exact($home_id, Metasync_Custom_Pages::META_HTML_CONTENT, $html);
 				update_post_meta($home_id, Metasync_Custom_Pages::META_HTML_FILENAME, $rel);
+				Metasync_Custom_Pages::release_html_save_lock($home_lock);
+				if (!$stored_ok) {
+					$failed[] = array('slug' => 'home', 'code' => 'html_store_failed', 'message' => 'The home page HTML could not be stored reliably. Retry shortly.');
+					continue;
+				}
 
 				// Make it the site's static front page (serves at "/").
 				update_option('show_on_front', 'page');
@@ -2509,8 +2565,20 @@ class Metasync_Custom_Pages_API
 			// tag the page with its manifest path so re-imports find it by identity, not slug.
 			update_post_meta($page_id, Metasync_Custom_Pages::META_LPS_PAGE_PATH, $effective_slug);
 			update_post_meta($page_id, Metasync_Custom_Pages::META_HTML_ENABLED, '1');
-			update_post_meta($page_id, Metasync_Custom_Pages::META_HTML_CONTENT, wp_unslash($html));
+			// Share the per-page lock; re-imports race concurrent editor or
+			// metabox saves of the same page.
+			$page_lock = Metasync_Custom_Pages::acquire_html_save_lock($page_id);
+			if ('' === $page_lock) {
+				$failed[] = array('slug' => $effective_slug, 'code' => 'html_save_locked', 'message' => 'Another HTML save is in progress for this page. Retry shortly.');
+				continue;
+			}
+			$stored_ok = Metasync_Custom_Pages::store_post_meta_exact($page_id, Metasync_Custom_Pages::META_HTML_CONTENT, $html);
 			update_post_meta($page_id, Metasync_Custom_Pages::META_HTML_FILENAME, $rel);
+			Metasync_Custom_Pages::release_html_save_lock($page_lock);
+			if (!$stored_ok) {
+				$failed[] = array('slug' => $effective_slug, 'code' => 'html_store_failed', 'message' => 'The page HTML could not be stored reliably. Retry shortly.');
+				continue;
+			}
 			wp_cache_delete($page_id, 'posts');
 			wp_cache_delete($page_id, 'post_meta');
 

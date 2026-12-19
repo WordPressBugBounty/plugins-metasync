@@ -7038,6 +7038,13 @@ class Metasync_Admin
         $action = sanitize_title($post_data['metasync_giapi_action']);
 
         // Map form action values to google_index_direct action values
+
+        // A console submit is a deliberate action: drop the token-failure
+        // negative cache so one real attempt is always made, instead of
+        // failing fast on a background auto-submit's recent failure.
+        if (function_exists('google_index_direct')) {
+            google_index_direct()->clear_token_failure_cache();
+        }
         if ($action === 'remove') {
             $action = 'delete';
         }
@@ -7184,21 +7191,18 @@ class Metasync_Admin
             $post_types = isset($options['post_types']) && is_array($options['post_types']) ? $options['post_types'] : [];
 
             if (in_array($post->post_type, $post_types)) {
-                // save_post is the single owner of auto-submit and also fires
-                // on REST-created posts, where nothing else may have loaded
-                // the Google Index helpers yet — load them on demand instead
-                // of silently skipping.
-                if (!function_exists('google_index_direct')) {
-                    $google_index_path = plugin_dir_path(dirname(__FILE__)) . 'google-index/google-index-init.php';
-                    if (file_exists($google_index_path)) {
-                        require_once $google_index_path;
-                    }
-                }
-                if (function_exists('google_index_direct')) {
-                    $service_info = google_index_direct()->get_service_account_info();
-                    if (!isset($service_info['error'])) {
-                        google_index_direct()->index_post($post_id, $post->post_type, 'update');
-                    }
+                // Hand the post to a delayed single cron event instead of
+                // calling the Indexing API inside save_post. The synchronous
+                // path chained the 30-second-timeout OAuth token request and
+                // the 30-second-timeout publish request into the editor save
+                // itself, and save_post fires twice for one classic publish
+                // (REST write + meta-box POST), spending two of the 200 daily
+                // publish calls. The short delay coalesces that double save
+                // into one submission; wp_next_scheduled keeps re-saves from
+                // stacking a second event while one is already pending. The
+                // cron handler re-checks every gate below before any HTTP.
+                if (!wp_next_scheduled('metasync_google_index_submit_event', [(int) $post_id])) {
+                    wp_schedule_single_event(time() + 60, 'metasync_google_index_submit_event', [(int) $post_id]);
                 }
             }
         }

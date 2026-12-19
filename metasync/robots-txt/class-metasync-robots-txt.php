@@ -89,8 +89,17 @@ class Metasync_Robots_Txt
      */
     public function serve_virtual_robots_txt($output, $public)
     {
-        // Only serve virtual content if physical file doesn't exist
-        if (!file_exists($this->robots_file_path)) {
+        // Only serve virtual content if the physical file doesn't rule the
+        // request — or when this site doesn't own that file at all. On
+        // multisite the shared physical robots.txt belongs to the main site
+        // (see site_owns_physical_file()); when the web server still routes
+        // a subsite's /robots.txt into WordPress — possible on per-host
+        // (subdomain / domain-mapped) networks without a physical file —
+        // the subsite's own virtual content must be served, never the
+        // shared file's rules. On subdirectory networks /robots.txt always
+        // resolves to the main site's output, so a subsite's virtual copy is
+        // only decorative for crawlers there (see the editor notice).
+        if (!file_exists($this->robots_file_path) || !$this->site_owns_physical_file()) {
             // Check if we have virtual content
             if ($this->database->is_virtual_mode()) {
                 $virtual_content = $this->database->get_virtual_content();
@@ -108,6 +117,77 @@ class Metasync_Robots_Txt
         // any sitemap line contributed by another provider's robots_txt filter
         // is preserved.
         return $output;
+    }
+
+    /**
+     * Whether the current site owns the physical robots.txt file.
+     *
+     * On multisite, ABSPATH . 'robots.txt' is one file shared by every site
+     * on the network: the web server serves that single file for all of
+     * them, so a write from any site rewrites the crawl rules for all the
+     * others, and the maintenance paths treated sibling subsite hosts as
+     * leftovers from a domain migration and deleted their Sitemap lines.
+     * Only the main site owns the physical file; subsites are confined to
+     * their per-site virtual storage, which WordPress serves through the
+     * robots_txt filter on per-host (subdomain / domain-mapped) networks.
+     * This matches the established multisite scoping: Rank Math keeps its
+     * editor virtual and per-site; Yoast restricts physical file editing
+     * away from subsites; Squirrly never writes a physical file at all.
+     *
+     * @return bool True on single sites and on the main site of a network.
+     */
+    private function site_owns_physical_file()
+    {
+        return !is_multisite() || is_main_site();
+    }
+
+    /**
+     * Whether the current site may edit the physical robots.txt file.
+     *
+     * Public read-only view of site_owns_physical_file() for the admin UI,
+     * the MCP tools and the importer, so they can label a subsite's scope
+     * honestly instead of implying writes land in the shared file.
+     *
+     * @return bool True on single sites and on the main site of a network.
+     */
+    public function current_site_owns_physical_file()
+    {
+        return $this->site_owns_physical_file();
+    }
+
+    /**
+     * Whether a network-shared physical robots.txt rules this subsite's URL.
+     *
+     * True on a multisite subsite when the shared physical file exists: on
+     * per-host (subdomain / domain-mapped) networks the web server serves
+     * that file for the subsite's host before WordPress runs; on
+     * subdirectory networks it serves it for the host root that governs
+     * every site's URLs. Either way crawlers receive the main site's file,
+     * which is what the editor's network-scope warning is about.
+     *
+     * @return bool
+     */
+    public function physical_file_shared_with_network()
+    {
+        return !$this->site_owns_physical_file() && is_file($this->robots_file_path);
+    }
+
+    /**
+     * Whether this subsite's host has its own robots.txt URL.
+     *
+     * True on per-host (subdomain / domain-mapped) networks: the subsite's
+     * scheme://host/robots.txt is a URL crawlers fetch and WordPress can
+     * serve it this site's virtual content. False on subdirectory networks,
+     * where every site shares the host root /robots.txt.
+     *
+     * @return bool
+     */
+    public function subsite_has_own_robots_url()
+    {
+        if (!is_multisite() || $this->site_owns_physical_file()) {
+            return true;
+        }
+        return function_exists('is_subdomain_install') && is_subdomain_install();
     }
 
     /**
@@ -129,17 +209,72 @@ class Metasync_Robots_Txt
             return $content;
         }
 
-        if ($this->sitemap_feature_enabled()) {
+        $feature_on = $this->sitemap_feature_enabled();
+
+        // A delete can leave the feature gate reading as enabled (news or
+        // video still on), while the general family's documents and their
+        // Sitemap lines are gone. The durable delete marker carries the
+        // swept names — the tracking option the delete cleared cannot
+        // enumerate them anymore — so the sweep below still runs and only
+        // for files MetaSync itself owned.
+        $deleted_names = array();
+        if ($feature_on
+            && class_exists('Metasync_Sitemap_Generator')
+            && defined('Metasync_Sitemap_Generator::SPLIT_DELETED_OPTION')) {
+            $marker = get_option(Metasync_Sitemap_Generator::SPLIT_DELETED_OPTION, false);
+            if (is_array($marker) && isset($marker['robots_names']) && is_array($marker['robots_names'])) {
+                foreach ($marker['robots_names'] as $deleted_name) {
+                    if (is_string($deleted_name) && '' !== $deleted_name) {
+                        $deleted_names[] = $deleted_name;
+                    }
+                }
+            }
+        }
+
+        if ($feature_on && empty($deleted_names)) {
             return $content;
         }
 
         // Match a Sitemap line pointing at one of MetaSync's own sitemap files.
         // The pattern is anchored to this site's full home URL so only files
         // MetaSync itself publishes are matched; a hand-added third-party
-        // Sitemap line (another host, or a different path on this host) is
-        // left in place, per the contract above.
+        // Sitemap line (another host, or a different path on this host — or
+        // a per-type-SHAPED name like my-custom-sitemap.xml) is left in
+        // place, per the contract above. The split layout's per-type
+        // document names are enumerated from the layout's own freshness
+        // set rather than matched by shape, so only files MetaSync actually
+        // built are swept.
+        //
+        // While the feature is ON, only the marker-activated path reaches
+        // here, and that path must not shape-match at all: the delete's own
+        // enumeration (index, news, video, and every swept name the marker
+        // recorded) is complete, and the numeric chunk shapes could catch a
+        // third-party sitemap.xml line that happens to live in the stored
+        // content. The feature-off path keeps the shapes: with the feature
+        // off there is no MetaSync sitemap at all, and those names are ours.
         $base = preg_quote(home_url('/'), '#');
-        $pattern = '#^[ \t]*Sitemap:[ \t]*' . $base . '(?:sitemap_index\.xml|sitemap\d*\.xml|news-sitemap\.xml|video-sitemap\.xml)[ \t]*\r?$#im';
+        if ($feature_on) {
+            $owned = [];
+        } else {
+            $owned = ['sitemap_index\.xml', 'sitemap\d*\.xml', 'news-sitemap\.xml', 'video-sitemap\.xml'];
+        }
+        $split_files = get_option('metasync_sitemap_split_files', []);
+        if (is_array($split_files)) {
+            foreach ($split_files as $split_name) {
+                if (is_string($split_name) && '' !== $split_name) {
+                    $owned[] = preg_quote($split_name, '#');
+                }
+            }
+        }
+        // The swept names always include the index (the delete records it),
+        // so this path never needs a filename shape: every name it strips is
+        // one the operator's delete verifiably owned. News and Video lines
+        // are not part of a general delete and stay for their own
+        // lifecycles.
+        foreach ($deleted_names as $deleted_name) {
+            $owned[] = preg_quote($deleted_name, '#');
+        }
+        $pattern = '#^[ \t]*Sitemap:[ \t]*' . $base . '(?:' . implode('|', array_unique($owned)) . ')[ \t]*\r?$#im';
         $filtered = preg_replace($pattern, '', $content);
 
         // Regex failure or nothing removed: return the original untouched.
@@ -186,12 +321,19 @@ class Metasync_Robots_Txt
      * and MetaSync lines on the current host are kept. Scheme and a www prefix
      * are not part of the host comparison, so http vs https and www vs bare stay.
      *
+     * On multisite this is skipped only for the network-shared physical file
+     * (the main site's, see site_owns_physical_file()): that file can
+     * legitimately list sibling sites' sitemaps, so a MetaSync filename on a
+     * different host is not a migration leftover there. A subsite's own
+     * virtual storage belongs to exactly one host, so stale foreign-host
+     * lines are still cleaned there — as on single sites.
+     *
      * @param string $content robots.txt content.
      * @return string Original content when nothing was removed.
      */
     private function strip_stale_host_sitemap_lines($content)
     {
-        if ('' === $content) {
+        if ('' === $content || (is_multisite() && $this->site_owns_physical_file())) {
             return $content;
         }
 
@@ -229,12 +371,37 @@ class Metasync_Robots_Txt
             $basename = strtolower(basename((string) $path));
             // sitemap.xml is a common third-party filename (Yoast and others).
             // Only drop MetaSync's own index, numbered, news, and video files
-            // when they still point at a previous host.
+            // when they still point at a previous host. Under the split
+            // layout the per-type documents are enumerated from the
+            // freshness set (and the delete marker's swept names) rather
+            // than matched by shape, so a same-shaped third-party name is
+            // still kept.
+            $split_names = [];
+            $split_files = get_option('metasync_sitemap_split_files', []);
+            if (is_array($split_files)) {
+                foreach ($split_files as $split_name) {
+                    if (is_string($split_name) && '' !== $split_name) {
+                        $split_names[] = strtolower($split_name);
+                    }
+                }
+            }
+            if (class_exists('Metasync_Sitemap_Generator')
+                && defined('Metasync_Sitemap_Generator::SPLIT_DELETED_OPTION')) {
+                $marker = get_option(Metasync_Sitemap_Generator::SPLIT_DELETED_OPTION, false);
+                if (is_array($marker) && isset($marker['robots_names']) && is_array($marker['robots_names'])) {
+                    foreach ($marker['robots_names'] as $deleted_name) {
+                        if (is_string($deleted_name) && '' !== $deleted_name) {
+                            $split_names[] = strtolower($deleted_name);
+                        }
+                    }
+                }
+            }
             $is_metasync_file = (
                 'sitemap_index.xml' === $basename
                 || 'news-sitemap.xml' === $basename
                 || 'video-sitemap.xml' === $basename
                 || (bool) preg_match('/^sitemap\d+\.xml$/', $basename)
+                || in_array($basename, $split_names, true)
             );
 
             if (!$is_metasync_file) {
@@ -267,7 +434,10 @@ class Metasync_Robots_Txt
         // to the editor UI and to the pre-write backup, so the next UI save
         // overwrote the manual file with stale virtual content while the
         // backup captured that same stale content instead of the real file.
-        if (file_exists($this->robots_file_path)) {
+        // On a multisite subsite the shared physical file belongs to the main
+        // site (see site_owns_physical_file()), so it is never this site's
+        // content: the read goes straight to this site's virtual storage.
+        if ($this->site_owns_physical_file() && file_exists($this->robots_file_path)) {
             // Try WP_Filesystem first
             if (function_exists('WP_Filesystem')) {
                 require_once ABSPATH . 'wp-admin/includes/file.php';
@@ -329,7 +499,9 @@ class Metasync_Robots_Txt
      */
     public function get_content_source()
     {
-        if (is_file($this->robots_file_path) && is_readable($this->robots_file_path)) {
+        // The physical file only speaks for the main site of a network (see
+        // site_owns_physical_file()); a shared file is not a subsite's source.
+        if ($this->site_owns_physical_file() && is_file($this->robots_file_path) && is_readable($this->robots_file_path)) {
             return 'physical';
         }
 
@@ -409,6 +581,61 @@ class Metasync_Robots_Txt
 
         // Read current content before saving
         $current_content = $this->read_robots_file();
+
+        // Multisite subsites never touch the shared physical file (see
+        // site_owns_physical_file()): the write goes straight to this site's
+        // per-site virtual storage, mirroring the virtual fallback at the
+        // bottom of this method. This is what keeps one subsite's save from
+        // rewriting the crawl rules of every other site on the network.
+        if (!$this->site_owns_physical_file()) {
+            $stored_virtual = $this->database->get_virtual_content();
+
+            // The unchanged short-circuit applies only when the virtual
+            // storage is live. read_robots_file() falls back to the plugin
+            // DEFAULT when nothing is stored (or the mode flag is off), and
+            // treating that default as "already saved" would report success
+            // without ever storing anything — a fresh subsite's sitemap
+            // regeneration would then never materialise its content, on
+            // every run, each reporting success.
+            if (
+                false !== $stored_virtual
+                && $this->database->is_virtual_mode()
+                && Metasync_Robots_Txt_Database::normalize_for_compare($stored_virtual) === Metasync_Robots_Txt_Database::normalize_for_compare($content)
+            ) {
+                $this->last_write_outcome['unchanged'] = true;
+                $this->last_write_outcome['mode'] = 'virtual';
+                return true;
+            }
+
+            // Only live virtual storage is worth a backup row. On a fresh
+            // subsite read_robots_file() returns the plugin DEFAULT — content
+            // that was never saved or served — and backing that up would put a
+            // phantom snapshot into the restore history.
+            $backup_content = (false !== $stored_virtual && '' !== trim((string) $stored_virtual)) ? $stored_virtual : null;
+
+            $virtual_stored = $this->database->store_virtual_content($content);
+            // update_option() returns false both on failure and when the new
+            // value equals the stored one; storage that now holds this
+            // content is a success either way (it also repairs a stored
+            // copy whose mode flag was left off).
+            if (
+                $virtual_stored
+                || Metasync_Robots_Txt_Database::normalize_for_compare((string) $this->database->get_virtual_content()) === Metasync_Robots_Txt_Database::normalize_for_compare($content)
+            ) {
+                $this->database->set_virtual_mode(true);
+                // The mode flag is what turns the stored content on; if it
+                // could not be set the save has not actually gone live.
+                if (!$this->database->is_virtual_mode()) {
+                    return new WP_Error('write_error', esc_html__('Could not enable the virtual robots.txt mode. Please try again.', 'metasync'));
+                }
+                $this->record_backup($backup_content);
+                $this->last_write_outcome['written'] = true;
+                $this->last_write_outcome['mode'] = 'virtual';
+                return true;
+            }
+
+            return new WP_Error('write_error', esc_html__('Could not store the virtual robots.txt content. Please try again.', 'metasync'));
+        }
 
         // If a readable physical file already holds this content (ignoring
         // line-ending and leading/trailing whitespace differences), return
@@ -749,8 +976,10 @@ class Metasync_Robots_Txt
      */
     public function file_exists()
     {
-        // Check physical file first
-        if (file_exists($this->robots_file_path)) {
+        // Check physical file first — but only when this site owns it. On a
+        // multisite subsite the shared file is the main site's, so only this
+        // site's virtual content can answer "exists" for this site.
+        if ($this->site_owns_physical_file() && file_exists($this->robots_file_path)) {
             return true;
         }
         
@@ -778,6 +1007,15 @@ class Metasync_Robots_Txt
      */
     public function is_writable()
     {
+        // Subsites on multisite never write the shared physical file — their
+        // edits land in per-site virtual storage (see site_owns_physical_file()),
+        // which is always writable. Reporting the shared file's writability
+        // here would make the editor readonly for exactly the sites whose
+        // writes are supposed to go virtual.
+        if (!$this->site_owns_physical_file()) {
+            return true;
+        }
+
         // If file exists, check if it's writable
         if (file_exists($this->robots_file_path)) {
             return wp_is_writable($this->robots_file_path);

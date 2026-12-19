@@ -2522,18 +2522,35 @@ class Metasync_SEO_Conflict_Handler {
 
         // The OG meta box pre-fills every field from the post and PERSISTS those
         // defaults on save, so a non-empty value does not prove the customer chose
-        // it. Only a value that differs from the default counts as theirs; an
-        // auto-filled one must not outrank OTTO. Same comparison
-        // Otto_html_class::apply_metabox_og_precedence() makes — without it the two
-        // disagree, and a page can lose the tag entirely because each side expects
-        // the other to supply it.
+        // it. Only a value that differs from the default counts as theirs.
+        //
+        // With "Prioritize approved OTTO values" on, that customer value is no
+        // longer the winner: the shared chain demotes it below OTTO's staging
+        // key. Asking the chain first keeps the value handed to a third-party
+        // plugin the same one the page renders. A customer value still wins
+        // when the setting is off, when OTTO's tier is empty, or when the
+        // per-post Disable OTTO toggle has dropped OTTO's tier.
+        $chained = Metasync_Seo_Precedence::resolve($post_id, $field);
+        $chained_value = (string) $chained['value'];
+        $chained_key   = (string) $chained['key'];
+
+        if ($chained_value !== '' && $this->social_chain_key_is_otto($field, $chained_key)) {
+            return $chained_value;
+        }
+
         $customized = $this->customized_metabox_value($post_id, $field);
         if ($customized !== '') {
             return $customized;
         }
 
         // Auto-filled or unset: skip MetaSync's own tier and take the rest of the
-        // chain — OTTO, then whatever an import brought in.
+        // chain — OTTO, then whatever an import brought in. The resolve above
+        // already walked the full chain; this second pass is the historical
+        // path for a customer key the snapshot collapse treats as empty.
+        if ($chained_value !== '' && !$this->social_chain_key_is_customer($field, $chained_key)) {
+            return $chained_value;
+        }
+
         $value = Metasync_Seo_Precedence::value(
             $post_id,
             $field,
@@ -2591,6 +2608,46 @@ class Metasync_SEO_Conflict_Handler {
         }
 
         return '';
+    }
+
+    /**
+     * Whether a resolved social-chain key is OTTO's staging key for that field.
+     *
+     * Used so "prioritize OTTO" can hand a third-party plugin OTTO's staged
+     * social text without also treating an imported tier as an override of the
+     * customer's typed value.
+     *
+     * @param string $field
+     * @param string $key
+     * @return bool
+     */
+    private function social_chain_key_is_otto($field, $key) {
+        $otto_keys = array(
+            Metasync_Seo_Precedence::FIELD_OG_TITLE            => '_metasync_otto_og_title',
+            Metasync_Seo_Precedence::FIELD_OG_DESCRIPTION      => '_metasync_otto_og_description',
+            Metasync_Seo_Precedence::FIELD_TWITTER_TITLE       => '_metasync_otto_twitter_title',
+            Metasync_Seo_Precedence::FIELD_TWITTER_DESCRIPTION => '_metasync_otto_twitter_description',
+        );
+
+        return isset($otto_keys[$field]) && $key === $otto_keys[$field];
+    }
+
+    /**
+     * Whether a resolved social-chain key is the customer meta box key.
+     *
+     * @param string $field
+     * @param string $key
+     * @return bool
+     */
+    private function social_chain_key_is_customer($field, $key) {
+        $customer_keys = array(
+            Metasync_Seo_Precedence::FIELD_OG_TITLE            => '_metasync_og_title',
+            Metasync_Seo_Precedence::FIELD_OG_DESCRIPTION      => '_metasync_og_description',
+            Metasync_Seo_Precedence::FIELD_TWITTER_TITLE       => '_metasync_twitter_title',
+            Metasync_Seo_Precedence::FIELD_TWITTER_DESCRIPTION => '_metasync_twitter_description',
+        );
+
+        return isset($customer_keys[$field]) && $key === $customer_keys[$field];
     }
 
     /**

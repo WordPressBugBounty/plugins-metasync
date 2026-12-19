@@ -79,6 +79,272 @@ class Metasync_Custom_Pages
     const META_LPS_PAGE_PATH = '_metasync_lps_page_path';
 
     /**
+     * True when a metabox save dropped the user's HTML because the shared
+     * per-page save lock was held elsewhere; drives the follow-up notice.
+     */
+    private $html_lock_dropped = false;
+
+    /**
+     * True when the byte-exact store could not verify the HTML landed; the
+     * screen must not claim the page was updated when it was not.
+     */
+    private $html_store_failed = false;
+
+    /**
+     * Run a read on the primary server. MySQL named locks are per-connection
+     * and replica reads can lag a write that just landed on the primary:
+     * with a HyperDB/LudicrousDB read-splitting drop-in, a GET_LOCK routed
+     * to a replica serializes against nothing, and a stored read taken
+     * after the lock can still observe the pre-write value. Reads are
+     * forced to the primary for the statement when the drop-in exposes its
+     * switch; stock wpdb runs on a single server and is untouched. The
+     * statement arrives as a closure so each caller keeps its
+     * $wpdb->get_var($wpdb->prepare(...)) pair in one place — the security
+     * sniffs (and readers) must see the prepare at the query it belongs to.
+     *
+     * The drop-ins differ in how the switch is exposed, so all three real
+     * shapes are handled: LudicrousDB 5.2+ routes via
+     * send_reads_to_primaries() (checked first — its deprecated
+     * send_reads_to_masters() wrapper would raise a doing-it-wrong notice),
+     * HyperDB via send_reads_to_masters() flipping an internal srtm flag,
+     * and older drop-ins exposed the flag as a plain property.
+     *
+     * @param callable $statement Prepared read statement to run.
+     * @return mixed Raw scalar result of the statement.
+     */
+    public static function on_primary(callable $statement)
+    {
+        global $wpdb;
+        if (!is_object($wpdb)) {
+            // wp-less embeds — the LPS import child processes load this
+            // class with function doubles and no wpdb object at all — are
+            // single-connection by definition: there is no replica routing
+            // to bypass and no connection a statement could run on. Callers
+            // already treat a null result as "no row found / trivially
+            // acquired", so short-circuit instead of probing (a bare
+            // property_exists() on null would fatal the whole process).
+            return null;
+        }
+        $enable = null;
+        $flag_property = null;
+        if (self::db_exposes($wpdb, 'send_reads_to_primaries')) {
+            $enable = 'send_reads_to_primaries';
+            // LudicrousDB may expose the method without the like-named
+            // property (the HyperDB lineage keeps the flag as `srtm`); fall
+            // back so the finally-restore below has something real to save.
+            $flag_property = property_exists($wpdb, 'send_reads_to_primaries') ? 'send_reads_to_primaries' : 'srtm';
+        } elseif (self::db_exposes($wpdb, 'send_reads_to_masters')) {
+            $enable = 'send_reads_to_masters';
+            $flag_property = 'srtm';
+        } elseif (property_exists($wpdb, 'send_reads_to_masters')) {
+            $flag_property = 'send_reads_to_masters';
+        }
+        // Both drop-ins declare the flag property (as an array) before the
+        // method sets it to true, so the pre-call value can always be saved.
+        $saved = null === $flag_property || !isset($wpdb->{$flag_property})
+            ? null
+            : $wpdb->{$flag_property};
+        try {
+            if (null !== $enable) {
+                $wpdb->{$enable}();
+            } elseif (null !== $flag_property) {
+                $wpdb->{$flag_property} = true;
+            }
+            return $statement();
+        } finally {
+            if (null !== $flag_property && null !== $saved) {
+                $wpdb->{$flag_property} = $saved;
+            }
+        }
+    }
+
+    /**
+     * True when the database object exposes the named routing switch. Kept
+     * as a helper taking the method name as data: a literal method_exists()
+     * on wpdb makes PHPStan treat the guarded call as always-false on the
+     * base class and flag the branch as dead.
+     *
+     * @param object|null $db     Database object, usually $wpdb.
+     * @param string      $method Routing switch method name.
+     * @return bool
+     */
+    private static function db_exposes($db, $method)
+    {
+        return is_object($db) && method_exists($db, $method);
+    }
+    /**
+     * Acquire the per-page HTML save lock shared with the visual editor and
+     * the REST/MCP writers, so no two writers race the same raw meta. Returns
+     * the lock name on success (release it with release_html_save_lock()) or
+     * an empty string when another writer holds it. The wpdb test stub has no
+     * dbh and returns null, which counts as acquired for unit tests.
+     *
+     * @param int $page_id Page the HTML belongs to.
+     * @return string Lock name, or '' when not acquired.
+     */
+    public static function acquire_html_save_lock($page_id)
+    {
+        global $wpdb;
+        // MySQL named locks are server-global and post IDs are only unique
+        // per site, so the blog id joins the name: without it two subsites
+        // saving their own page 42 serialize behind each other for no
+        // reason (and the loser's save is dropped after the 5s wait). The
+        // id comes from wpdb itself — get_current_blog_id() would need a
+        // stub in every isolated test process, and wpdb::$blogid is always
+        // current after switch_to_blog().
+        $blog_id = isset($wpdb->blogid) ? (int) $wpdb->blogid : 0;
+        $lock_name = 'metasync_html_save_' . $blog_id . '_' . (int) $page_id;
+        $lock_result = self::on_primary(static function () use ($wpdb, $lock_name) {
+            return $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 5)', $lock_name));
+        });
+        // A null result with no connection object at all is the unit-test
+        // stub — trivially acquired. A null result from a real wpdb whose
+        // query just failed (a dropped connection after template_redirect,
+        // where check_connection() no longer dies) must NOT read as a held
+        // lock: a SQL error means the lock was never taken, and treating it
+        // as acquired would let two requests both "hold" it and interleave
+        // raw-meta writes. last_error is read isset()-guarded because the
+        // test stubs do not declare the property.
+        $lock_acquired = null === $lock_result && empty($wpdb->dbh)
+            ? ((isset($wpdb->last_error) && '' !== (string) $wpdb->last_error) ? 0 : 1)
+            : (int) $lock_result;
+        return 1 === $lock_acquired ? $lock_name : '';
+    }
+
+    /**
+     * Release a lock acquired by acquire_html_save_lock(); safe to call with
+     * an empty name (never acquired). Runs on the primary like the acquire,
+     * because a named lock is only visible to the connection that took it.
+     *
+     * @param string $lock_name Lock name from acquire_html_save_lock().
+     */
+    public static function release_html_save_lock($lock_name)
+    {
+        global $wpdb;
+        if ('' !== $lock_name) {
+            self::on_primary(static function () use ($wpdb, $lock_name) {
+                return $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock_name));
+            });
+        }
+    }
+
+    /**
+     * Store a post meta row with the exact bytes given. update_post_meta()
+     * fires hooks and is tried first, but core runs wp_unslash() inside
+     * update_metadata(), so a value that was not request-slashed — REST and
+     * MCP JSON payloads, file imports, or request shapes that arrive
+     * pre-unslashed — silently loses backslashes (CSS escapes like "\f101").
+     * When the read-back does not match, the row is repaired with a direct
+     * write so every writer of the raw HTML meta stores byte-exact content.
+     *
+     * @param int    $post_id  Post the meta belongs to.
+     * @param string $meta_key Meta key to write.
+     * @param string $value    Exact bytes to store.
+     * @return bool True when the stored value matches the given bytes.
+     */
+    public static function store_post_meta_exact($post_id, $meta_key, $value)
+    {
+        global $wpdb;
+
+        if (!is_object($wpdb)) {
+            // No wpdb object: this class is running inside a harness that
+            // stubs the WP function layer with no storage behind it (the
+            // LPS zip-import child processes). The wrapper IS the whole
+            // storage layer there — there is no raw row to verify against
+            // and no update_metadata() serialization semantics to defeat —
+            // so store through it and report its result.
+            $slashed = function_exists('wp_slash') ? wp_slash($value) : $value;
+            if (wp_unslash($slashed) !== $value) {
+                $slashed = $value;
+            }
+            return (bool) update_post_meta($post_id, $meta_key, $slashed);
+        }
+
+        $read_back = static function () use ($post_id, $wpdb, $meta_key) {
+            // The verification read must observe the write this helper just
+            // made: with a read-splitting drop-in, a replica still lagging
+            // that write would report a mismatch and trigger a needless
+            // repair pass (or a false failure), so the read is forced to the
+            // primary exactly like the editor's save-path read.
+            $raw = self::on_primary(static function () use ($wpdb, $post_id, $meta_key) {
+                return $wpdb->get_var($wpdb->prepare(
+                    "SELECT meta_value FROM {$wpdb->postmeta} WHERE post_id = %d AND meta_key = %s ORDER BY meta_id DESC LIMIT 1",
+                    $post_id,
+                    $meta_key
+                ));
+            });
+            if (null === $raw && empty($wpdb->dbh)) {
+                return (string) get_post_meta($post_id, $meta_key, true);
+            }
+            // The column may hold the SERIALIZED form of a string value that
+            // merely looks like serialized data (update_metadata() runs
+            // maybe_serialize()). Readers get the inner string back, so the
+            // byte the comparison must use is the decoded one — comparing
+            // the raw column made this helper "repair" a healthy double
+            // encoding by overwriting it with the raw bytes, after which
+            // every reader unserialized the page into an array.
+            $decoded = maybe_unserialize($raw);
+            return is_string($decoded) ? $decoded : (string) $raw;
+        };
+
+        // Slash the value for the API write so the FIRST write carries the
+        // exact bytes: core runs wp_unslash() inside update_metadata(), and
+        // handing it an unslashed value meant every backslash-carrying page
+        // was first stored stripped — hooks and front-end reads observed the
+        // corrupted bytes for the window before the repair, and a crash in
+        // that window left them permanent. wp_slash() does not round-trip
+        // NUL bytes, so the guard falls back to the raw value for those.
+        $slashed = function_exists('wp_slash') ? wp_slash($value) : $value;
+        if (wp_unslash($slashed) !== $value) {
+            $slashed = $value;
+        }
+        update_post_meta($post_id, $meta_key, $slashed);
+        if ($read_back() === (string) $value) {
+            return true;
+        }
+
+        if (!empty($wpdb->dbh)) {
+            // The repair writes the serialized form of the value, exactly
+            // what update_metadata() would have stored for it: a value that
+            // looks like serialized data must stay wrapped, or every reader
+            // unserializes it into the wrong type.
+            $stored_form = maybe_serialize($value);
+            $wpdb->query($wpdb->prepare(
+                "UPDATE {$wpdb->postmeta} SET meta_value = %s WHERE post_id = %d AND meta_key = %s",
+                $stored_form,
+                $post_id,
+                $meta_key
+            ));
+            if ($read_back() !== (string) $value) {
+                // A read-back that still disagrees after the UPDATE means
+                // either a replica-stale read (the row exists and already
+                // matches) or a genuinely missing row. Inserting on the stale
+                // case would mint a duplicate row on every save, so the row's
+                // existence is confirmed before the insert — on the primary,
+                // like every other verification read here.
+                $meta_id = self::on_primary(static function () use ($wpdb, $post_id, $meta_key) {
+                    return $wpdb->get_var($wpdb->prepare(
+                        "SELECT meta_id FROM {$wpdb->postmeta} WHERE post_id = %d AND meta_key = %s LIMIT 1",
+                        $post_id,
+                        $meta_key
+                    ));
+                });
+                if (null === $meta_id) {
+                    $wpdb->insert(
+                        $wpdb->postmeta,
+                        array('post_id' => $post_id, 'meta_key' => $meta_key, 'meta_value' => $stored_form),
+                        array('%d', '%s', '%s')
+                    );
+                }
+            }
+            if (function_exists('wp_cache_delete')) {
+                wp_cache_delete($post_id, 'post_meta');
+            }
+        }
+        return $read_back() === (string) $value;
+    }
+
+    /**
      * Initialize the custom pages functionality
      */
     public function __construct()
@@ -91,6 +357,10 @@ class Metasync_Custom_Pages
 
         // Save post meta
         add_action('save_post', array($this, 'save_custom_html_meta'), 10, 2);
+
+        // Surface a dropped metabox save on the redirected edit screen
+        add_filter('redirect_post_location', array($this, 'flag_html_lock_redirect'));
+        add_action('admin_notices', array($this, 'print_html_lock_notice'));
 
         // Template redirect to serve raw HTML
         add_action('template_redirect', array($this, 'serve_raw_html'), 5);
@@ -327,15 +597,33 @@ class Metasync_Custom_Pages
             return;
         }
 
-        // Save HTML enabled status
         $html_enabled = isset($_POST['metasync_html_enabled']) ? '1' : '0';
-        update_post_meta($post_id, self::META_HTML_ENABLED, $html_enabled);
 
-        // Save HTML content
+        // Save HTML content. The enabled flag is written under the same lock
+        // as the content it gates: flipping it first would leave the page
+        // marked enabled while the save that carried the new content was
+        // dropped by the lock, half-applying one editor action.
         if (isset($_POST['metasync_html_content'])) {
+            // Share the visual editor's per-page advisory lock: both admin
+            // writers update the same raw meta and must not race its hash check.
+            $lock_name = self::acquire_html_save_lock($post_id);
+            if ('' === $lock_name) {
+                $this->html_lock_dropped = true;
+                return;
+            }
+
             // Don't sanitize HTML content - we trust admin users
             $html_content = wp_unslash($_POST['metasync_html_content']);
-            update_post_meta($post_id, self::META_HTML_CONTENT, $html_content);
+            $stored_ok = self::store_post_meta_exact($post_id, self::META_HTML_CONTENT, $html_content);
+            if (!$stored_ok) {
+                $this->html_store_failed = true;
+                self::release_html_save_lock($lock_name);
+                return;
+            }
+            update_post_meta($post_id, self::META_HTML_ENABLED, $html_enabled);
+            self::release_html_save_lock($lock_name);
+        } else {
+            update_post_meta($post_id, self::META_HTML_ENABLED, $html_enabled);
         }
 
         // Handle file upload
@@ -350,9 +638,19 @@ class Metasync_Custom_Pages
                 $html_content = file_get_contents($file['tmp_name']);
                 
                 if ($html_content !== false && !empty($html_content)) {
-                    update_post_meta($post_id, self::META_HTML_CONTENT, $html_content);
+                    $lock_name = self::acquire_html_save_lock($post_id);
+                    if ('' === $lock_name) {
+                        $this->html_lock_dropped = true;
+                        return;
+                    }
+                    if (!self::store_post_meta_exact($post_id, self::META_HTML_CONTENT, $html_content)) {
+                        $this->html_store_failed = true;
+                        self::release_html_save_lock($lock_name);
+                        return;
+                    }
                     update_post_meta($post_id, self::META_HTML_FILENAME, sanitize_file_name($file['name']));
-                    
+                    self::release_html_save_lock($lock_name);
+
                     // Set admin notice
                     add_action('admin_notices', function() use ($file) {
                         echo '<div class="notice notice-success is-dismissible">';
@@ -375,6 +673,49 @@ class Metasync_Custom_Pages
                     echo '</div>';
                 });
             }
+        }
+    }
+
+    /**
+     * Flag the post-save redirect when a metabox save was dropped because the
+     * per-page HTML lock was held elsewhere. The notice itself cannot be
+     * hooked from save_custom_html_meta(): save_post runs before the editor
+     * redirects, and admin_notices for that request has already fired — the
+     * query arg carries the fact to the request that renders the screen.
+     *
+     * @param string $location Redirect target.
+     * @return string
+     */
+    public function flag_html_lock_redirect($location)
+    {
+        if ($this->html_lock_dropped) {
+            $location = add_query_arg('metasync_html_lock_failed', '1', $location);
+        }
+        if ($this->html_store_failed) {
+            $location = add_query_arg('metasync_html_store_failed', '1', $location);
+        }
+        return $location;
+    }
+
+    /**
+     * Print the follow-up notice for a dropped metabox save. Without it the
+     * screen shows "Page updated" while the submitted HTML was never stored.
+     */
+    public function print_html_lock_notice()
+    {
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- display-only flag set by this class on the save redirect
+        if (isset($_GET['metasync_html_lock_failed'])) {
+            echo '<div class="notice notice-error is-dismissible"><p><strong>'
+                . esc_html__('Save skipped:', 'metasync') . '</strong> '
+                . esc_html__('another HTML save was still in progress, so your changes were not stored. Please try again.', 'metasync')
+                . '</p></div>';
+        }
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- display-only flag set by this class on the save redirect
+        if (isset($_GET['metasync_html_store_failed'])) {
+            echo '<div class="notice notice-error is-dismissible"><p><strong>'
+                . esc_html__('Save failed:', 'metasync') . '</strong> '
+                . esc_html__('the HTML could not be stored reliably, so the page kept its previous content. Please try again.', 'metasync')
+                . '</p></div>';
         }
     }
 
