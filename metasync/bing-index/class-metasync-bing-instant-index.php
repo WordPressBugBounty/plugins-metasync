@@ -305,7 +305,7 @@ class Metasync_Bing_Instant_Index
 	{
 		// Check if Bing Instant Indexing is enabled
 		$seo_controls = Metasync::get_option('seo_controls');
-		if (!($seo_controls['enable_binginstantindex'] ?? false)) {
+		if (($seo_controls['enable_binginstantindex'] ?? '') !== 'true') {
 			return $actions;
 		}
 
@@ -725,7 +725,7 @@ class Metasync_Bing_Instant_Index
 		// Respect the Indexation Control on/off toggle: auto-submit must stay
 		// silent when the feature is disabled, mirroring the row-action gate.
 		$seo_controls = Metasync::get_option('seo_controls');
-		if (!($seo_controls['enable_binginstantindex'] ?? false)) {
+		if (($seo_controls['enable_binginstantindex'] ?? '') !== 'true') {
 			return;
 		}
 
@@ -782,7 +782,7 @@ class Metasync_Bing_Instant_Index
 	private function submit_url_scheduled($url)
 	{
 		$seo_controls = Metasync::get_option('seo_controls');
-		if (!($seo_controls['enable_binginstantindex'] ?? false)) {
+		if (($seo_controls['enable_binginstantindex'] ?? '') !== 'true') {
 			return;
 		}
 

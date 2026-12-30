@@ -272,6 +272,15 @@ class Metasync_Settings_Fields {
             'render_callback' => array($this->admin_instance, 'render_db_cleanup_section')
         );
 
+        $config['settings_transfer'] = array(
+            'title' => 'Export & Import Settings',
+            'description' => 'Copy selected plugin settings between sites without moving credentials or site-specific data',
+            'icon' => 'migrate',
+            'priority' => 26,
+            'default_open' => false,
+            'render_callback' => array($this->admin_instance, 'render_settings_transfer_section')
+        );
+
         $config['performance'] = array(
             'title' => 'Performance & CPU Load',
             'description' => 'Configure CPU load thresholds to prevent processing during peak server load',

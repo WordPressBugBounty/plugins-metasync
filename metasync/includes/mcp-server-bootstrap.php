@@ -109,6 +109,8 @@ function metasync_mcp_tool_catalogue() {
 			'MCP_Tool_Update_Plugin_Settings',
 			'MCP_Tool_List_Plugin_Settings_Schema',
 			'MCP_Tool_Get_MCP_Settings',
+			'MCP_Tool_Export_Plugin_Settings',
+			'MCP_Tool_Import_Plugin_Settings',
 		],
 		'Schema Markup Management' => [
 			'MCP_Tool_Get_Schema_Markup',

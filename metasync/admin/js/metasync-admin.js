@@ -403,6 +403,27 @@
 	var saConnectNonceToken = null;
 	var saConnectOutcomeSent = false;
 	var saConnectPopupClosed = false;
+    var saConnectAttemptId = 0;
+    function getSafeConnectUrl(connectUrl) {
+        try {
+            var parsed = new URL(connectUrl);
+            var allowedHosts = ['searchatlas.com', 'app.searchatlas.com', 'auth.searchatlas.com'];
+            var configuredDomain = typeof metaSync !== 'undefined' ? metaSync.dashboard_domain : '';
+            if (configuredDomain) {
+                try {
+                    allowedHosts.push(new URL(configuredDomain).hostname.toLowerCase());
+                } catch (e) {
+                    // Ignore an invalid optional dashboard domain.
+                }
+            }
+            var allowed = parsed.protocol === 'https:' && allowedHosts.some(function (host) {
+                return parsed.hostname.toLowerCase() === host || parsed.hostname.toLowerCase().endsWith('.' + host);
+            });
+            return allowed ? parsed.href : '';
+        } catch (e) {
+            return '';
+        }
+    }
 
 	function reportConnectOutcome(outcome, reason) {
 		if (saConnectOutcomeSent || !saConnectNonceToken) {
@@ -443,34 +464,40 @@
 		});
 	}
 
-	function reportConnectOutcomeBeacon(outcome, reason) {
-		if (saConnectOutcomeSent || !saConnectNonceToken) {
-			return;
-		}
-		saConnectOutcomeSent = true;
-		var ajaxUrl = (typeof metaSync !== 'undefined' && metaSync.ajax_url) ? metaSync.ajax_url : ajaxurl;
-		var payload = {
-			action: 'metasync_record_connect_outcome',
-			nonce: (typeof metaSync !== 'undefined' && metaSync.sa_connect_nonce) ? metaSync.sa_connect_nonce : '',
-			nonce_token: saConnectNonceToken,
-			outcome: outcome,
-			reason: reason
-		};
-		if (navigator.sendBeacon) {
-			var params = new URLSearchParams();
-			Object.keys(payload).forEach(function (key) {
-				params.append(key, payload[key]);
-			});
-			navigator.sendBeacon(ajaxUrl, params);
-			return;
-		}
-		$.ajax({
-			url: ajaxUrl,
-			type: 'POST',
-			async: false,
-			data: payload
-		});
-	}
+    function reportConnectOutcomeBeacon(outcome, reason) {
+        if (saConnectOutcomeSent || !saConnectNonceToken) {
+            return;
+        }
+        var ajaxUrl = (typeof metaSync !== 'undefined' && metaSync.ajax_url) ? metaSync.ajax_url : ajaxurl;
+        var payload = {
+            action: 'metasync_record_connect_outcome',
+            nonce: (typeof metaSync !== 'undefined' && metaSync.sa_connect_nonce) ? metaSync.sa_connect_nonce : '',
+            nonce_token: saConnectNonceToken,
+            outcome: outcome,
+            reason: reason
+        };
+        if (navigator.sendBeacon && typeof URLSearchParams !== 'undefined') {
+            try {
+                var params = new URLSearchParams();
+                Object.keys(payload).forEach(function (key) {
+                    params.append(key, payload[key]);
+                });
+                if (navigator.sendBeacon(ajaxUrl, params)) {
+                    saConnectOutcomeSent = true;
+                    return;
+                }
+            } catch (e) {
+                // Fall back to the regular AJAX request below.
+            }
+        }
+        saConnectOutcomeSent = true;
+        $.ajax({
+            url: ajaxUrl,
+            type: 'POST',
+            async: false,
+            data: payload
+        });
+    }
 
 
 	function handleSearchAtlasConnect() {
@@ -479,6 +506,14 @@
 		if (!$button.length) {
 			return;
 		}
+        if (saConnectNonceToken && !saConnectOutcomeSent) {
+            reportConnectOutcomeBeacon('abandon', 'page_left');
+        }
+        stopSearchAtlasPolling();
+        saConnectAttemptId++;
+        var attemptId = saConnectAttemptId;
+        saConnectNonceToken = null;
+        saConnectOutcomeSent = false;
 		
 		// Enhanced loading state with spinner and CSS class (prevent dashboard.js conflicts)
 		$button.prop('disabled', true)
@@ -512,9 +547,14 @@
 			},
 			timeout: 30000, // 30 second timeout
 			success: function (response) {
+                if (attemptId !== saConnectAttemptId) {
+                    return;
+                }
 	
 				
 				if (response.success) {
+                    saConnectNonceToken = response.data.nonce_token || null;
+                    saConnectOutcomeSent = false;
 					
 					// Update button state
 					$button.removeClass('connecting dashboard-loading')
@@ -523,9 +563,16 @@
 					
 	
 					
+                    var safeConnectUrl = getSafeConnectUrl(response.data.connect_url);
+                    if (!safeConnectUrl) {
+                        reportConnectOutcome('failure', 'invalid_connect_url');
+                        resetConnectButton();
+                        showConnectError('❌ Connection Failed', 'The authentication URL was not accepted. Please try again.');
+                        return;
+                    }
 					// Small delay for better UX (let user see the message)
 					setTimeout(function () {
-						console.log('🔍 Opening connect popup with URL:', response.data.connect_url);
+                        console.log('🔍 Opening connect popup with URL:', safeConnectUrl);
 						
 						// Detect mobile device for better experience
 						var isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
@@ -545,7 +592,7 @@
 							saConnectNonceToken = null;
 							showConnectInfo('📱 Mobile Authentication',
 								'Opening ' + getPluginName() + ' authentication. You\'ll be redirected back after logging in.');
-							window.location.href = response.data.connect_url;
+                            window.location.href = safeConnectUrl;
 							return;
 						} else {
 							// Desktop: enhanced popup window
@@ -569,7 +616,7 @@
 						
 						// Open SSO URL in popup with enhanced window properties
 						saConnectWindow = window.open(
-							response.data.connect_url, 
+                            safeConnectUrl,
 							'searchatlas-connect',
 							windowFeatures
 						);
@@ -599,7 +646,7 @@
 										action: function () {
 											// Funnel step: user fell back to a plain new tab.
 											reportConnectStep('open_in_tab');
-											window.open(response.data.connect_url, '_blank');
+                                            window.open(safeConnectUrl, '_blank');
 											startSearchAtlasPolling(response.data.nonce_token);
 										}
 									}]
@@ -711,6 +758,7 @@
 		saConnectNonceToken = nonceToken || null;
 		saConnectOutcomeSent = false;
 		saConnectPopupClosed = false;
+        var pollingAttemptId = saConnectAttemptId;
 		var pollCount = 0;
 		// Funnel step: the client is now polling for the connect result.
 		reportConnectStep('poll_started');
@@ -799,8 +847,10 @@
 					nonce: metaSync.sa_connect_nonce || '',
 					nonce_token: nonceToken
 				},
-				success: function (response) {
-					if (response.success && response.data.updated) {
+                success: function (response) {
+                    if (pollingAttemptId !== saConnectAttemptId || saConnectOutcomeSent || !(response.success && response.data.updated)) {
+                        return;
+                    }
 						stopSearchAtlasPolling();
 						if (saConnectWindow) {
 							saConnectWindow.close();
@@ -890,11 +940,11 @@
 								}
 							}, 1000);
 							
-						} else if (statusCode === 404) {
-							// Website not registered
-							var effectiveDomain = response.data.effective_domain || metaSync.dashboard_domain;
-							showConnectNotRegistered(effectiveDomain);
-							resetConnectButton();
+                        } else if (statusCode === 404) {
+                            // Website not registered
+                            var effectiveDomain = response.data.effective_domain || metaSync.dashboard_domain;
+                            showConnectNotRegistered(effectiveDomain, response.data.message);
+                            resetConnectButton();
 							
 						} else if (statusCode === 500) {
 							// Server error
@@ -928,7 +978,6 @@
 							);
 							resetConnectButton();
 						}
-					}
 				},
 				error: function (xhr, status, error) {
 					// Continue polling even if individual request fails, but provide feedback
@@ -1100,14 +1149,15 @@
 		}
 	}
 
-	function showConnectNotRegistered(dashboardDomain) {
-		// Use dashboard domain if provided, otherwise fallback to effective domain (includes whitelabel)
-		var domain = dashboardDomain || metaSync.dashboard_domain;
-		var registerUrl = domain + '/seo-automation-v3/create-project';
-		
-		showConnectWarning(
-			'⚠️ Website Not Registered',
-			'Your website hasn\'t been registered with ' + getPluginName() + ' yet. The connect check could not find this site on your account. Register the website, then try connecting again.',
+    function showConnectNotRegistered(dashboardDomain, reason) {
+        // Use dashboard domain if provided, otherwise fallback to effective domain (includes whitelabel)
+        var domain = dashboardDomain || metaSync.dashboard_domain;
+        var registerUrl = domain + '/seo-automation-v3/create-project';
+        var reasonText = reason ? 'Reason: ' + $('<div>').text(reason).html() + '. ' : '';
+
+        showConnectWarning(
+            '⚠️ Website Not Registered',
+            reasonText + 'Your website hasn\'t been registered with ' + getPluginName() + ' yet. Next step: register the website, then try connecting again.',
 			[{
 				text: '🌐 Register Website',
 				action: function () {

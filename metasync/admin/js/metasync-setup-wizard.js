@@ -18,6 +18,11 @@
 		state: {},
 		ssoPopup: null,
 		ssoPollingInterval: null,
+        ssoNonceToken: null,
+        ssoOutcomeSent: false,
+        ssoGenerationInFlight: false,
+        ssoGenerationCancelled: false,
+        ssoGenerationId: 0,
 
 		/**
          * Initialize wizard
@@ -32,6 +37,11 @@
          */
 		bindEvents: function () {
 			var self = this;
+            $(window).off('pagehide.metasyncWizardConnect').on('pagehide.metasyncWizardConnect', function () {
+                if (!self.ssoOutcomeSent && self.ssoNonceToken) {
+                    self.reportConnectOutcome('abandon', 'page_left', true);
+                }
+            });
 
 			// Navigation buttons
 			$('.wizard-btn-next').on('click', function () {
@@ -99,11 +109,27 @@
 				self.completeWizard();
 			});
 		},
+        abandonActiveSSO: function () {
+            if (this.ssoGenerationInFlight && !this.ssoNonceToken) {
+                this.ssoGenerationCancelled = true;
+                this.ssoGenerationInFlight = false;
+                this.resetSSOButton();
+                return;
+            }
+            if (!this.ssoNonceToken || this.ssoOutcomeSent) {
+                return;
+            }
+            this.reportConnectOutcome('abandon', 'page_left');
+            this.resetSSOButton();
+        },
+
 
 		/**
          * Go to next step
          */
 		nextStep: function () {
+            this.abandonActiveSSO();
+
 			if (this.validateCurrentStep()) {
 				this.saveStepData();
 				if (this.currentStep < this.totalSteps) {
@@ -117,6 +143,8 @@
          * Go to previous step
          */
 		prevStep: function () {
+            this.abandonActiveSSO();
+
 			if (this.currentStep > 1) {
 				this.currentStep--;
 				this.renderStep(this.currentStep);
@@ -127,6 +155,8 @@
          * Skip current step
          */
 		skipStep: function () {
+            this.abandonActiveSSO();
+
 			// Just go to next step without validation
 			if (this.currentStep < this.totalSteps) {
 				this.currentStep++;
@@ -138,6 +168,7 @@
          * Go to specific step
          */
 		goToStep: function (step) {
+                this.abandonActiveSSO();
 			if (step >= 1 && step <= this.totalSteps) {
 				this.currentStep = step;
 				this.renderStep(step);
@@ -249,14 +280,23 @@
 			var self = this;
 			var $button = $('#wizard-connect-btn');
 			var pluginName = metasyncWizardData.pluginName || 'Search Atlas';
+            var generationId = ++self.ssoGenerationId;
 
 			$button.prop('disabled', true).text('Opening SSO...');
+            self.ssoGenerationInFlight = true;
+            self.ssoGenerationCancelled = false;
 
 			$.post(ajaxurl, {
 				action: 'metasync_generate_connect_url',
 				nonce: metasyncWizardData.saConnectNonce
-			}, function (response) {
-				if (response.success) {
+            }, function (response) {
+                self.ssoGenerationInFlight = false;
+                if (generationId !== self.ssoGenerationId || self.ssoGenerationCancelled || self.currentStep !== 2) {
+                    return;
+                }
+                if (response.success) {
+                    self.ssoNonceToken = response.data.nonce_token || null;
+                    self.ssoOutcomeSent = false;
 					// Validate URL is a safe https:// URL from an allowed SSO domain before opening.
 					// This prevents open redirect to arbitrary hosts, javascript: or data: URIs.
 					var connectUrl = response.data.connect_url;
@@ -281,14 +321,17 @@
 								// Poll for completion
 								self.pollSSOStatus(response.data.nonce_token);
 							} else {
+                                self.abandonActiveSSO();
 								$button.prop('disabled', false).text('Connect with ' + pluginName);
 								alert('Popup was blocked. Please allow popups for this site and try again.');
 							}
 						} else {
+                            self.abandonActiveSSO();
 							$button.prop('disabled', false).text('Connect with ' + pluginName);
 							alert('Invalid SSO URL. Please try again.');
 						}
 					} catch (e) {
+                        self.abandonActiveSSO();
 						$button.prop('disabled', false).text('Connect with ' + pluginName);
 						alert('Invalid SSO URL. Please try again.');
 					}
@@ -296,94 +339,141 @@
 					$button.prop('disabled', false).text('Connect with ' + pluginName);
 					alert('Failed to generate SSO URL. Please try again.');
 				}
-			}).fail(function () {
-				$button.prop('disabled', false).text('Connect with ' + pluginName);
-				alert('An error occurred. Please try again.');
-			});
+            }).fail(function () {
+                self.ssoGenerationInFlight = false;
+                if (self.ssoGenerationCancelled || self.currentStep !== 2) {
+                    return;
+                }
+                $button.prop('disabled', false).text('Connect with ' + pluginName);
+                alert('An error occurred. Please try again.');
+            });
 		},
 
 		/**
          * Poll SSO status
          */
+        reportConnectOutcome: function (outcome, reason, useBeacon) {
+            if (this.ssoOutcomeSent || !this.ssoNonceToken) {
+                return;
+            }
+            var ajaxUrl = typeof ajaxurl !== 'undefined' ? ajaxurl : '';
+            var payload = {
+                action: 'metasync_record_connect_outcome',
+                nonce: metasyncWizardData.saConnectNonce,
+                nonce_token: this.ssoNonceToken,
+                outcome: outcome,
+                reason: reason
+            };
+            if (useBeacon && navigator.sendBeacon && typeof URLSearchParams !== 'undefined') {
+                try {
+                    var params = new URLSearchParams();
+                    Object.keys(payload).forEach(function (key) {
+                        params.append(key, payload[key]);
+                    });
+                    if (navigator.sendBeacon(ajaxUrl, params)) {
+                        this.ssoOutcomeSent = true;
+                        return;
+                    }
+                } catch (e) {
+                    // Fall back to the regular AJAX request below.
+                }
+            }
+            this.ssoOutcomeSent = true;
+            $.post(ajaxUrl, payload);
+        },
+
 		pollSSOStatus: function (nonceToken) {
 			var self = this;
 			var attempts = 0;
 			var maxAttempts = 12; // 60 seconds (12 * 5 seconds)
 			var pluginName = metasyncWizardData.pluginName || 'Search Atlas';
 			var $button = $('#wizard-connect-btn');
+            var pollingNonceToken = nonceToken;
+            self.ssoNonceToken = nonceToken || self.ssoNonceToken;
+            self.ssoOutcomeSent = false;
 
-			self.ssoPollingInterval = setInterval(function () {
-				attempts++;
+            self.ssoPollingInterval = setInterval(function () {
+                attempts++;
 
-				// Update button with countdown
-				var timeLeft = Math.ceil((maxAttempts - attempts) * 5);
-				$button.text('Waiting for authentication (' + timeLeft + 's)...');
+                // Stop before issuing a request at the deadline. A late status
+                // response must not turn a timed-out attempt into a second UI result.
+                if (attempts >= maxAttempts) {
+                    clearInterval(self.ssoPollingInterval);
+                    self.ssoPollingInterval = null;
 
-				$.post(ajaxurl, {
-					action: 'metasync_check_connect_status',
-					nonce: metasyncWizardData.saConnectNonce,
-					nonce_token: nonceToken
-				}, function (response) {
-					if (response.success && response.data.updated) {
-						// Stop polling and close popup
-						clearInterval(self.ssoPollingInterval);
-						self.ssoPollingInterval = null;
+                    if (self.ssoPopup && !self.ssoPopup.closed) {
+                        self.ssoPopup.close();
+                    }
+                    self.ssoPopup = null;
 
-						if (self.ssoPopup && !self.ssoPopup.closed) {
-							self.ssoPopup.close();
-						}
-						self.ssoPopup = null;
+                    self.reportConnectOutcome('timeout', 'authentication_timeout');
+                    self.resetSSOButton();
+                    alert('Authentication timed out after 60 seconds. Please try again and complete the authentication more quickly.');
+                    return;
+                }
 
-						var statusCode = response.data.status_code || 200;
+                // Update button with countdown
+                var timeLeft = Math.ceil((maxAttempts - attempts) * 5);
+                $button.text('Waiting for authentication (' + timeLeft + 's)...');
 
-						if (statusCode === 200) {
-							// Success: Update UI to show connected state
-							$('.wizard-step-connection').html(
-								'<div class="wizard-step-header">' +
-								'<h2>🔗 Connect to ' + pluginName + '</h2>' +
-								'<p>Link your WordPress site to your ' + pluginName + ' account for advanced features.</p>' +
-								'</div>' +
-								'<div class="wizard-step-content">' +
-								'<div class="wizard-connection-success">' +
-								'<span class="success-icon">✓</span>' +
-								'<h3>Successfully Connected!</h3>' +
-								'<p>Your site is linked to ' + pluginName + '.</p>' +
-								'</div>' +
-								'</div>'
-							);
-						} else if (statusCode === 403) {
-							// Authentication failed
-							self.resetSSOButton();
-							alert('Authentication failed. Please check your credentials and try again.');
-						} else if (statusCode === 500) {
-							// Server error
-							self.resetSSOButton();
-							alert('Server error occurred. Please try again later or contact support.');
-						} else {
-							// Unknown status
-							self.resetSSOButton();
-							alert('Unexpected response received. Please try again.');
-						}
-					}
-				}).fail(function () {
-					// Continue polling even if individual request fails
-					// Don't show error for temporary network issues
-				});
+                $.post(ajaxurl, {
+                    action: 'metasync_check_connect_status',
+                    nonce: metasyncWizardData.saConnectNonce,
+                    nonce_token: nonceToken
+                }, function (response) {
+                    if (pollingNonceToken !== self.ssoNonceToken || self.ssoOutcomeSent || !response.success || !response.data.updated) {
+                        return;
+                    }
 
-				// Stop polling after max attempts (timeout)
-				if (attempts >= maxAttempts) {
-					clearInterval(self.ssoPollingInterval);
-					self.ssoPollingInterval = null;
+                    // The server already recorded the terminal outcome for a
+                    // connected or pull-error response. Ignore later replies.
+                    self.ssoOutcomeSent = true;
+                    clearInterval(self.ssoPollingInterval);
+                    self.ssoPollingInterval = null;
 
-					if (self.ssoPopup && !self.ssoPopup.closed) {
-						self.ssoPopup.close();
-					}
-					self.ssoPopup = null;
+                    if (self.ssoPopup && !self.ssoPopup.closed) {
+                        self.ssoPopup.close();
+                    }
+                    self.ssoPopup = null;
 
-					self.resetSSOButton();
-					alert('Authentication timed out after 60 seconds. Please try again and complete the authentication more quickly.');
-				}
-			}, 5000); // Poll every 5 seconds
+                    var statusCode = response.data.status_code || 200;
+
+                    if (statusCode === 200) {
+                        // Success: Update UI to show connected state
+                        $('.wizard-step-connection').html(
+                            '<div class="wizard-step-header">' +
+                            '<h2>🔗 Connect to ' + pluginName + '</h2>' +
+                            '<p>Link your WordPress site to your ' + pluginName + ' account for advanced features.</p>' +
+                            '</div>' +
+                            '<div class="wizard-step-content">' +
+                            '<div class="wizard-connection-success">' +
+                            '<span class="success-icon">✓</span>' +
+                            '<h3>Successfully Connected!</h3>' +
+                            '<p>Your site is linked to ' + pluginName + '.</p>' +
+                            '</div>' +
+                            '</div>'
+                        );
+                    } else if (statusCode === 404) {
+                        self.resetSSOButton();
+                        var reason = response.data.message ? 'Reason: ' + response.data.message + '\n\n' : '';
+                        alert(reason + 'This website is not registered with ' + pluginName + ' yet. Next step: add it as a project in your ' + pluginName + ' dashboard, then click Connect again.');
+                    } else if (statusCode === 403) {
+                        // Authentication failed
+                        self.resetSSOButton();
+                        alert('Authentication failed. Please check your credentials and try again.');
+                    } else if (statusCode === 500) {
+                        // Server error
+                        self.resetSSOButton();
+                        alert('Server error occurred. Please try again later or contact support.');
+                    } else {
+                        // Unknown status
+                        self.resetSSOButton();
+                        alert('Unexpected response received. Please try again.');
+                    }
+                }).fail(function () {
+                    // Continue polling even if individual request fails.
+                });
+            }, 5000); // Poll every 5 seconds
 		},
 
 		/**

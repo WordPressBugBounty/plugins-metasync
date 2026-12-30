@@ -840,7 +840,7 @@ class Metasync_Admin_Navigation
         }
 
         // Bing Console (conditional)
-        if ($seo_controls['enable_binginstantindex'] ?? false) {
+        if (($seo_controls['enable_binginstantindex'] ?? '') === 'true') {
             $register_submenu('bing_console', 'Bing Console', 'Bing Console', $menu_capability, $menu_slug . '-bing-console', array($admin, 'create_admin_bing_console_page'));
         }
 

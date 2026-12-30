@@ -293,8 +293,13 @@ class MetaSync_Sentry_WordPress {
             ? sanitize_email($feedback['whitelabel_support_email']) : '';
         $site_url = isset($feedback['site_url']) ? esc_url_raw($feedback['site_url']) : '';
         $event_data['tags']['is_whitelabel'] = $is_whitelabel ? 'true' : 'false';
-        $event_data['tags']['whitelabel_brand_name'] = $brand_name;
-        $event_data['tags']['whitelabel_support_email'] = $support_email;
+        // Sentry flags an empty tag value as "<invalid>", so unset values get no tag.
+        if ($brand_name !== '') {
+            $event_data['tags']['whitelabel_brand_name'] = $brand_name;
+        }
+        if ($support_email !== '') {
+            $event_data['tags']['whitelabel_support_email'] = $support_email;
+        }
         $event_data['tags']['site_url'] = $site_url;
         $event_data['contexts']['white_label'] = array(
             'is_whitelabel' => $is_whitelabel,

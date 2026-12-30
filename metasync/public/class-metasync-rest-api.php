@@ -5146,11 +5146,8 @@ class Metasync_Rest_Api
                 $success_key = 'metasync_sa_connect_success_' . md5($token);
                 $this->set_sso_transient($success_key, true, 300);
 
-                // The success IS this attempt's terminal outcome. Close the
-                // one-terminal contract so a late client beacon (abandon on
-                // pagehide, a throttled tick-24 timeout) cannot record a
-                // second terminal after searchatlas_connected.
-                set_transient('metasync_connect_outcome_' . md5($token), 'success', 15 * MINUTE_IN_SECONDS);
+                // The terminal analytics claim is made when the successful
+                // heartbeat event is emitted, after the connection is stored.
 
                 // Clear JWT token cache when API key is updated to ensure fresh tokens
                 $this->clear_jwt_token_cache();
@@ -5277,6 +5274,11 @@ class Metasync_Rest_Api
     private function trigger_immediate_heartbeat_after_sa_connect($token)
     {
         try {
+            // Claim before the synchronous heartbeat so a slow heartbeat cannot
+            // let the browser's timeout or page-leave outcome win first.
+            $claimed = !class_exists('Metasync_Connect_Manager')
+                || Metasync_Connect_Manager::instance()->claim_connect_outcome($token, 'success');
+
             // Use WordPress action system to trigger immediate heartbeat check
             // This is more reliable than trying to access admin class directly
             do_action('metasync_trigger_immediate_heartbeat', 'Search Atlas Connect - API key and UUID retrieved');
@@ -5284,7 +5286,9 @@ class Metasync_Rest_Api
             // Consent-gated product analytics: the real activation moment.
             // The pull-based poll can persist the same staged result more than once;
             // one event per connect attempt.
-            Metasync_PostHog::feature_once('searchatlas_connected', array('success' => true, 'reason' => 'connected'), md5('connected|' . $token), 15 * MINUTE_IN_SECONDS);
+            if ($claimed) {
+                Metasync_PostHog::feature_once('searchatlas_connected', array('success' => true, 'reason' => 'connected'), md5('connected|' . $token), 15 * MINUTE_IN_SECONDS);
+            }
 
             // Also ensure heartbeat cron is scheduled now that we have an API key
             do_action('metasync_ensure_heartbeat_cron_scheduled');

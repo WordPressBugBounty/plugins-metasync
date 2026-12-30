@@ -56,11 +56,18 @@ abstract class MCP_Tool_Base {
      * @return array
      */
     public function get_definition() {
-        return [
+        $definition = [
             'name' => $this->get_name(),
             'description' => $this->get_description(),
             'inputSchema' => $this->get_input_schema()
         ];
+
+        if (!class_exists('Metasync_MCP_Tool_Access')) {
+            require_once dirname(__DIR__) . '/includes/class-metasync-mcp-tool-access.php';
+        }
+        $definition['annotations'] = Metasync_MCP_Tool_Access::get_tool_annotations($definition['name']);
+
+        return $definition;
     }
 
     /**

@@ -114,6 +114,17 @@ class Metasync_Redirection
                 $this->pattern_index[] = $row;
             }
         }
+
+        // After every stored source has claimed its own key (last write wins
+        // among duplicates, matching pre-existing oldest-active semantics),
+        // fill subdirectory aliases only where that path is still empty. An
+        // alias of /old-page then follows the same winner as /old-page.
+        foreach ($this->exact_index as $norm => $row) {
+            $prefixed = $this->with_home_path_prefix($norm);
+            if ($prefixed !== $norm && !isset($this->exact_index[$prefixed])) {
+                $this->exact_index[$prefixed] = $row;
+            }
+        }
     }
 
     /**
@@ -133,6 +144,167 @@ class Metasync_Redirection
     private function decode_stored_source($source)
     {
         return rawurldecode((string) $source);
+    }
+
+    /**
+     * Path of home_url() with no trailing slash, or '' when WordPress lives at
+     * the domain root. Used to match site-relative redirect sources against a
+     * subdirectory REQUEST_URI without rewriting stored rows.
+     *
+     * @return string e.g. '/blog' or ''.
+     */
+    private function home_url_path()
+    {
+        $path = wp_parse_url(home_url('/'), PHP_URL_PATH);
+        if (!is_string($path) || $path === '' || $path === '/') {
+            return '';
+        }
+        return rtrim($path, '/') ?: '';
+    }
+
+    /**
+     * Prefix a site-relative path with the WordPress home path. No-op on root
+     * installs and when the path already includes that prefix.
+     *
+     * @param string $path Normalized leading-slash path.
+     * @return string
+     */
+    private function with_home_path_prefix($path)
+    {
+        $path = (string) $path;
+        $home = $this->home_url_path();
+        if ($home === '' || $path === '') {
+            return $path;
+        }
+        if ($path === $home || strpos($path, $home . '/') === 0) {
+            return $path;
+        }
+        if ($path[0] !== '/') {
+            $path = '/' . $path;
+        }
+        return $home . $path;
+    }
+
+    /**
+     * Request paths that may match a stored source: the raw URI, the URI with
+     * the home path stripped, and the URI with the home path added. Root
+     * installs return the raw path only.
+     *
+     * @param string $path Request path, query already stripped.
+     * @return string[] Unique normalized paths.
+     */
+    private function request_path_match_candidates($path)
+    {
+        $path = $this->normalize_uri_path($path);
+        $candidates = array($path);
+        $home = $this->home_url_path();
+        if ($home === '') {
+            return $candidates;
+        }
+
+        if ($path === $home) {
+            $candidates[] = '/';
+        } elseif (strpos($path, $home . '/') === 0) {
+            $stripped = substr($path, strlen($home));
+            $candidates[] = ($stripped === '') ? '/' : $stripped;
+        }
+
+        $prefixed = $this->with_home_path_prefix($path);
+        if ($prefixed !== $path) {
+            $candidates[] = $prefixed;
+        }
+
+        return array_values(array_unique($candidates));
+    }
+
+    /**
+     * Whether two paths are the same redirect hop on this WordPress.
+     * /old-page and /blog/old-page are one hop on a subdirectory install.
+     *
+     * @param string $left
+     * @param string $right
+     * @return bool
+     */
+    private function paths_are_same_redirect_hop($left, $right)
+    {
+        $left = $this->normalize_uri_path($left);
+        $right = $this->normalize_uri_path($right);
+        if ($left === $right) {
+            return true;
+        }
+        $left_set = $this->request_path_match_candidates($left);
+        $right_set = $this->request_path_match_candidates($right);
+        return count(array_intersect($left_set, $right_set)) > 0;
+    }
+
+    /**
+     * Canonical hop key for loop and health walks: the site-relative path
+     * when the URI is under home_url(), otherwise the raw path.
+     *
+     * @param string $path
+     * @return string
+     */
+    private function canonical_redirect_hop($path)
+    {
+        $path = $this->normalize_uri_path($path);
+        $home = $this->home_url_path();
+        if ($home !== '' && ($path === $home || strpos($path, $home . '/') === 0)) {
+            $stripped = ($path === $home) ? '/' : substr($path, strlen($home));
+            return ($stripped === '') ? '/' : $stripped;
+        }
+        return $path;
+    }
+
+    /**
+     * Keep a relative destination on this WordPress. /new-page becomes
+     * /subdir/new-page when home_url() lives in a subdirectory. Destinations
+     * that already include the home path, and any absolute or protocol-relative
+     * URL, are returned unchanged so prefixed stored rows and Allow External
+     * Redirects keep working.
+     *
+     * @param string $destination Processed destination URL or path.
+     * @return string
+     */
+    private function resolve_site_relative_destination($destination)
+    {
+        $destination = (string) $destination;
+        if ($destination === '') {
+            return $destination;
+        }
+        if (strpos($destination, '//') === 0 || strpos($destination, '://') !== false) {
+            return $destination;
+        }
+
+        $home = $this->home_url_path();
+        if ($home === '') {
+            return $destination;
+        }
+
+        $fragment = '';
+        $fragment_pos = strpos($destination, '#');
+        if ($fragment_pos !== false) {
+            $fragment = substr($destination, $fragment_pos);
+            $destination = substr($destination, 0, $fragment_pos);
+        }
+
+        $query = '';
+        $query_pos = strpos($destination, '?');
+        if ($query_pos !== false) {
+            $query = substr($destination, $query_pos);
+            $destination = substr($destination, 0, $query_pos);
+        }
+
+        if ($destination === '') {
+            return $query . $fragment;
+        }
+        if ($destination[0] !== '/') {
+            return $destination . $query . $fragment;
+        }
+        if ($destination === $home || strpos($destination, $home . '/') === 0) {
+            return $destination . $query . $fragment;
+        }
+
+        return $home . $destination . $query . $fragment;
     }
 
     function contains($haystack, $needle, $caseSensitive = false)
@@ -334,6 +506,12 @@ class Metasync_Redirection
             // Keep full URI path for matching (don't strip leading slash)
             // This allows matching against full URLs like /wordpress/index.php/category/article/*
 
+            // Compare the stored source against both the raw request path and
+            // the site-relative path (home_url() prefix stripped). That way
+            // /old-page matches /blog/old-page, and a stored /blog/old-page
+            // still matches the raw REQUEST_URI.
+            $uri_candidates = $this->request_path_match_candidates($normalized_uri);
+
             // Handle regex patterns
             if ($pattern_type === 'regex' && $regex_pattern) {
                 // Validate regex pattern before using it
@@ -349,13 +527,14 @@ class Metasync_Redirection
                 $matches = [];
                 // Suppress warnings for invalid regex and check result
                 # $result = @preg_match($regex_pattern, $normalized_uri, $matches);
-                $result = @preg_match($normalized_pattern, $normalized_uri, $matches);
-
-                if ($result === 1) {
-                    $match_found = true;
-                    // Store captured groups for replacement
-                    if (isset($matches[1])) {
-                        $captured_path = $matches[1];
+                foreach ($uri_candidates as $candidate_uri) {
+                    $result = @preg_match($normalized_pattern, $candidate_uri, $matches);
+                    if ($result === 1) {
+                        $match_found = true;
+                        if (isset($matches[1])) {
+                            $captured_path = $matches[1];
+                        }
+                        break;
                     }
                 }
                 // If $result === false, regex is invalid - skip silently
@@ -365,62 +544,86 @@ class Metasync_Redirection
 
                 if ($has_wildcard) {
                     // Handle wildcard pattern
-                    $match_result = $this->match_wildcard($normalized_source, $normalized_uri);
-                    if ($match_result !== false) {
-                        $match_found = true;
-                        $captured_path = $match_result;
+                    foreach ($uri_candidates as $candidate_uri) {
+                        $match_result = $this->match_wildcard($normalized_source, $candidate_uri);
+                        if ($match_result !== false) {
+                            $match_found = true;
+                            $captured_path = $match_result;
+                            break;
+                        }
                     }
                 } else {
                     // Handle legacy pattern matching (non-wildcard)
                     switch ($source_value) {
                         case 'exact':
-                            if ($normalized_source === $normalized_uri) {
+                            if (in_array($normalized_source, $uri_candidates, true)) {
                                 $match_found = true;
                             }
                             break;
                         case 'contain':
-                            if ($this->contains($normalized_uri, $normalized_source)) {
-                                $match_found = true;
+                            foreach ($uri_candidates as $candidate_uri) {
+                                if ($this->contains($candidate_uri, $normalized_source)) {
+                                    $match_found = true;
+                                    break;
+                                }
                             }
                             break;
                         case 'start':
-                            if (str_starts_with($normalized_uri, $normalized_source)) {
-                                $match_found = true;
+                            foreach ($uri_candidates as $candidate_uri) {
+                                if (str_starts_with($candidate_uri, $normalized_source)) {
+                                    $match_found = true;
+                                    break;
+                                }
                             }
                             break;
                         case 'end':
-                            if (str_ends_with($normalized_uri, $normalized_source)) {
-                                $match_found = true;
+                            foreach ($uri_candidates as $candidate_uri) {
+                                if (str_ends_with($candidate_uri, $normalized_source)) {
+                                    $match_found = true;
+                                    break;
+                                }
                             }
                             break;
                         default:
                             // Handle new pattern_type field
                             switch ($pattern_type) {
                                 case 'exact':
-                                    if ($normalized_source === $normalized_uri) {
+                                    if (in_array($normalized_source, $uri_candidates, true)) {
                                         $match_found = true;
                                     }
                                     break;
                                 case 'contain':
-                                    if ($this->contains($normalized_uri, $normalized_source)) {
-                                        $match_found = true;
+                                    foreach ($uri_candidates as $candidate_uri) {
+                                        if ($this->contains($candidate_uri, $normalized_source)) {
+                                            $match_found = true;
+                                            break;
+                                        }
                                     }
                                     break;
                                 case 'start':
-                                    if (str_starts_with($normalized_uri, $normalized_source)) {
-                                        $match_found = true;
+                                    foreach ($uri_candidates as $candidate_uri) {
+                                        if (str_starts_with($candidate_uri, $normalized_source)) {
+                                            $match_found = true;
+                                            break;
+                                        }
                                     }
                                     break;
                                 case 'end':
-                                    if (str_ends_with($normalized_uri, $normalized_source)) {
-                                        $match_found = true;
+                                    foreach ($uri_candidates as $candidate_uri) {
+                                        if (str_ends_with($candidate_uri, $normalized_source)) {
+                                            $match_found = true;
+                                            break;
+                                        }
                                     }
                                     break;
                                 case 'wildcard':
-                                    $match_result = $this->match_wildcard($normalized_source, $normalized_uri);
-                                    if ($match_result !== false) {
-                                        $match_found = true;
-                                        $captured_path = $match_result;
+                                    foreach ($uri_candidates as $candidate_uri) {
+                                        $match_result = $this->match_wildcard($normalized_source, $candidate_uri);
+                                        if ($match_result !== false) {
+                                            $match_found = true;
+                                            $captured_path = $match_result;
+                                            break;
+                                        }
                                     }
                                     break;
                             }
@@ -443,6 +646,10 @@ class Metasync_Redirection
                 if ($row->url_redirect_to) {
                     // Replace wildcards or $1 placeholders in destination URL
                     $destination = $this->process_destination_url($row->url_redirect_to, $captured_path);
+                    // Site-relative destinations (/new-page) must stay on this
+                    // WordPress, including subdirectory installs. Prefixed
+                    // stored destinations and full URLs are left unchanged.
+                    $destination = $this->resolve_site_relative_destination($destination);
                     // Self-loop backstop: a row whose own pattern re-matches its
                     // destination can never terminate. A start rule /shop ->
                     // /shop/all answers the redirect target too, and a wildcard
@@ -558,9 +765,10 @@ class Metasync_Redirection
     {
         $this->ensure_redirect_index();
 
-        $normalized = $this->normalize_uri_path($uri);
-        if (isset($this->exact_index[$normalized])) {
-            return $this->exact_index[$normalized];
+        foreach ($this->request_path_match_candidates($uri) as $candidate_path) {
+            if (isset($this->exact_index[$candidate_path])) {
+                return $this->exact_index[$candidate_path];
+            }
         }
 
         foreach ($this->pattern_index as $candidate) {
@@ -677,6 +885,7 @@ class Metasync_Redirection
                 $uri = isset($parsed['path']) ? $parsed['path'] : '/';
                 $query = isset($parsed['query']) ? $parsed['query'] : '';
             } else {
+                $dest = $this->resolve_site_relative_destination($dest);
                 $dest_parts = explode('?', $dest, 2);
                 $uri = (isset($dest_parts[0][0]) && $dest_parts[0][0] === '/') ? $dest_parts[0] : '/' . $dest_parts[0];
                 $query = isset($dest_parts[1]) ? $dest_parts[1] : '';
@@ -754,7 +963,7 @@ class Metasync_Redirection
             $max_hops = 1;
         }
 
-        $source_uri = $this->normalize_uri_path($source);
+        $source_uri = $this->canonical_redirect_hop($source);
 
         // Pseudo row representing the rule about to be saved, in the exact
         // storage shape the matcher reads: source path => per-source match
@@ -781,8 +990,8 @@ class Metasync_Redirection
         // path on another host (/a -> https://elsewhere.example/a) stays
         // rejected, as it was before the pattern-aware check existed.
         $probe_dest = $this->process_destination_url((string) $destination, 'metasync-loop-probe');
-        $current = $this->normalize_uri_path($this->strip_fragment_and_decode($probe_dest));
-        if ($current === $source_uri) {
+        $current = $this->canonical_redirect_hop($this->strip_fragment_and_decode($probe_dest));
+        if ($this->paths_are_same_redirect_hop($current, $source_uri)) {
             $chain = array($source_uri, $current);
             return true;
         }
@@ -817,7 +1026,7 @@ class Metasync_Redirection
         $chain = array($source_uri, $current);
         foreach ($probes as $probe_segment) {
             $probe_dest = $this->process_destination_url((string) $destination, $probe_segment);
-            $current = $this->normalize_uri_path($this->strip_fragment_and_decode($probe_dest));
+            $current = $this->canonical_redirect_hop($this->strip_fragment_and_decode($probe_dest));
             if ($this->probe_walk_reenters($new_row, $source_uri, $current, $max_hops, $walk)) {
                 $chain = $walk;
                 return true;
@@ -882,11 +1091,11 @@ class Metasync_Redirection
                 return $this->get_destination_for_row_and_uri($new_row, $match_uri) !== null;
             }
 
-            $current = $this->normalize_uri_path($dest);
+            $current = $this->canonical_redirect_hop($dest);
 
             $walk[] = $current;
 
-            if ($current === $source_uri) {
+            if ($this->paths_are_same_redirect_hop($current, $source_uri)) {
                 return true;
             }
         }
@@ -1063,6 +1272,13 @@ class Metasync_Redirection
             }
         }
 
+        foreach ($exact_map as $norm => $destination) {
+            $prefixed = $this->with_home_path_prefix($norm);
+            if ($prefixed !== $norm && !isset($exact_map[$prefixed])) {
+                $exact_map[$prefixed] = $destination;
+            }
+        }
+
         // Determine which records to check
         if ($redirect_id !== null) {
             $record = $this->db_redirection->find((int) $redirect_id);
@@ -1101,8 +1317,8 @@ class Metasync_Redirection
             }
 
             // Walk chain using the prebuilt index
-            $current = $this->normalize_uri_path($destination);
-            $chain = array($source_path, $current);
+            $current = $this->canonical_redirect_hop($destination);
+            $chain = array($this->canonical_redirect_hop($source_path), $current);
             $seen = array();
             $is_loop = false;
             $hard_limit = 20;
@@ -1115,12 +1331,23 @@ class Metasync_Redirection
                 $seen[$current] = true;
 
                 // O(1) exact-match lookup first
-                $dest = isset($exact_map[$current]) ? $exact_map[$current] : null;
+                $dest = null;
+                foreach ($this->request_path_match_candidates($current) as $candidate_path) {
+                    if (isset($exact_map[$candidate_path])) {
+                        $dest = $exact_map[$candidate_path];
+                        break;
+                    }
+                }
                 if ($dest === null) {
                     // Try trailing slash variant
                     $alt = (substr($current, -1) === '/') ? rtrim($current, '/') : $current . '/';
                     if ($alt !== '' && $alt !== $current) {
-                        $dest = isset($exact_map[$alt]) ? $exact_map[$alt] : null;
+                        foreach ($this->request_path_match_candidates($alt) as $candidate_path) {
+                            if (isset($exact_map[$candidate_path])) {
+                                $dest = $exact_map[$candidate_path];
+                                break;
+                            }
+                        }
                     }
                 }
                 // Fallback: scan pattern-based rows only (small set)
@@ -1144,7 +1371,7 @@ class Metasync_Redirection
                     break;
                 }
 
-                $current = $this->normalize_uri_path($dest);
+                $current = $this->canonical_redirect_hop($dest);
                 $chain[] = $current;
             }
 
@@ -1344,6 +1571,7 @@ class Metasync_Redirection
             // Normalize trailing slashes so /path and /path/ match equivalently
             $normalized_source = rtrim($normalized_source, '/') ?: '/';
             $normalized_uri = rtrim($normalized_uri, '/') ?: '/';
+            $uri_candidates = $this->request_path_match_candidates($normalized_uri);
 
             // --- Matching: regex, wildcard, or legacy pattern types ---
 
@@ -1354,71 +1582,97 @@ class Metasync_Redirection
                 }
                 $normalized_pattern = $this->normalize_regex_pattern($regex_pattern);
                 $matches = array();
-                if (@preg_match($normalized_pattern, $normalized_uri, $matches) === 1) {
-                    $match_found = true;
-                    $captured_path = isset($matches[1]) ? $matches[1] : '';
+                foreach ($uri_candidates as $candidate_uri) {
+                    if (@preg_match($normalized_pattern, $candidate_uri, $matches) === 1) {
+                        $match_found = true;
+                        $captured_path = isset($matches[1]) ? $matches[1] : '';
+                        break;
+                    }
                 }
             } else {
                 // Non-regex: check for * in source (wildcard) or use exact/contain/start/end
                 $has_wildcard = $pattern_type !== 'contain' && strpos($normalized_source, '*') !== false;
                 if ($has_wildcard) {
-                    // Wildcard: e.g. /old/* matches /old/page and captures "page" for destination
-                    $match_result = $this->match_wildcard($normalized_source, $normalized_uri);
-                    if ($match_result !== false) {
-                        $match_found = true;
-                        $captured_path = $match_result;
+                    foreach ($uri_candidates as $candidate_uri) {
+                        $match_result = $this->match_wildcard($normalized_source, $candidate_uri);
+                        if ($match_result !== false) {
+                            $match_found = true;
+                            $captured_path = $match_result;
+                            break;
+                        }
                     }
                 } else {
                     // Legacy pattern: source_value can be the pattern type when key is the path
                     switch ($source_value) {
                         case 'exact':
-                            if ($normalized_source === $normalized_uri) {
+                            if (in_array($normalized_source, $uri_candidates, true)) {
                                 $match_found = true;
                             }
                             break;
                         case 'contain':
-                            if ($this->contains($normalized_uri, $normalized_source)) {
-                                $match_found = true;
+                            foreach ($uri_candidates as $candidate_uri) {
+                                if ($this->contains($candidate_uri, $normalized_source)) {
+                                    $match_found = true;
+                                    break;
+                                }
                             }
                             break;
                         case 'start':
-                            if (str_starts_with($normalized_uri, $normalized_source)) {
-                                $match_found = true;
+                            foreach ($uri_candidates as $candidate_uri) {
+                                if (str_starts_with($candidate_uri, $normalized_source)) {
+                                    $match_found = true;
+                                    break;
+                                }
                             }
                             break;
                         case 'end':
-                            if (str_ends_with($normalized_uri, $normalized_source)) {
-                                $match_found = true;
+                            foreach ($uri_candidates as $candidate_uri) {
+                                if (str_ends_with($candidate_uri, $normalized_source)) {
+                                    $match_found = true;
+                                    break;
+                                }
                             }
                             break;
                         default:
                             // Fallback to row-level pattern_type when source_value is not a known type
                             switch ($pattern_type) {
                                 case 'exact':
-                                    if ($normalized_source === $normalized_uri) {
+                                    if (in_array($normalized_source, $uri_candidates, true)) {
                                         $match_found = true;
                                     }
                                     break;
                                 case 'contain':
-                                    if ($this->contains($normalized_uri, $normalized_source)) {
-                                        $match_found = true;
+                                    foreach ($uri_candidates as $candidate_uri) {
+                                        if ($this->contains($candidate_uri, $normalized_source)) {
+                                            $match_found = true;
+                                            break;
+                                        }
                                     }
                                     break;
                                 case 'start':
-                                    if (str_starts_with($normalized_uri, $normalized_source)) {
-                                        $match_found = true;
+                                    foreach ($uri_candidates as $candidate_uri) {
+                                        if (str_starts_with($candidate_uri, $normalized_source)) {
+                                            $match_found = true;
+                                            break;
+                                        }
                                     }
                                     break;
                                 case 'end':
-                                    if (str_ends_with($normalized_uri, $normalized_source)) {
-                                        $match_found = true;
+                                    foreach ($uri_candidates as $candidate_uri) {
+                                        if (str_ends_with($candidate_uri, $normalized_source)) {
+                                            $match_found = true;
+                                            break;
+                                        }
                                     }
                                     break;
                                 case 'wildcard':
-                                    $match_result = $this->match_wildcard($normalized_source, $normalized_uri);
-                                    if ($match_result !== false) {
-                                        $match_found = true;
-                                        $captured_path = $match_result;
+                                    foreach ($uri_candidates as $candidate_uri) {
+                                        $match_result = $this->match_wildcard($normalized_source, $candidate_uri);
+                                        if ($match_result !== false) {
+                                            $match_found = true;
+                                            $captured_path = $match_result;
+                                            break;
+                                        }
                                     }
                                     break;
                             }
@@ -1547,16 +1801,13 @@ class Metasync_Redirection
         // Build the lookup index (lazy, once per request)
         $this->ensure_redirect_index();
 
-        // O(1) exact-match lookup first
-        $normalized_uri = $uri;
-        if (!empty($normalized_uri) && $normalized_uri[0] !== '/') {
-            $normalized_uri = '/' . $normalized_uri;
-        }
-        $normalized_uri = rtrim($normalized_uri, '/') ?: '/';
-
-        if (isset($this->exact_index[$normalized_uri])) {
-            if ($this->source_url_redirection($this->exact_index[$normalized_uri], $uri, $incoming_query)) {
-                return;
+        // O(1) exact-match lookup first. Try the raw REQUEST_URI and the
+        // site-relative spelling so /old-page matches /blog/old-page.
+        foreach ($this->request_path_match_candidates($uri) as $candidate_path) {
+            if (isset($this->exact_index[$candidate_path])) {
+                if ($this->source_url_redirection($this->exact_index[$candidate_path], $uri, $incoming_query)) {
+                    return;
+                }
             }
         }
 

@@ -99,6 +99,7 @@ class Metasync_MCP_Tool_Access {
 		'wordpress_get_otto_status' => 'read',
 		'wordpress_get_permalink_structure' => 'read',
 		'wordpress_get_plugin_settings' => 'read',
+		'wordpress_export_plugin_settings' => 'read',
 		'wordpress_get_post' => 'read',
 		'wordpress_get_post_by_url' => 'read',
 		'wordpress_get_post_categories' => 'read',
@@ -161,6 +162,7 @@ class Metasync_MCP_Tool_Access {
 		'wordpress_update_otto_persistence_settings' => 'write',
 		'wordpress_update_permalink_structure' => 'write',
 		'wordpress_update_plugin_settings' => 'write',
+		'wordpress_import_plugin_settings' => 'write',
 		'wordpress_update_post' => 'write',
 		'wordpress_update_post_meta' => 'write',
 		'wordpress_update_post_snippets' => 'write',
@@ -228,6 +230,8 @@ class Metasync_MCP_Tool_Access {
 			'wordpress_update_plugin_settings',
 			'wordpress_list_plugin_settings_schema',
 			'wordpress_get_mcp_settings',
+			'wordpress_export_plugin_settings',
+			'wordpress_import_plugin_settings',
 			'wordpress_get_site_info',
 			'wordpress_update_site_info',
 			'wordpress_get_reading_settings',
@@ -370,5 +374,30 @@ class Metasync_MCP_Tool_Access {
 	 */
 	public static function classified_tool_count() {
 		return count(self::$tool_access);
+	}
+
+	/**
+	 * Build standard MCP annotations from the existing access classification.
+	 *
+	 * Write tools are conservatively marked destructive because they can mutate
+	 * site state. Read tools are idempotent; write tools leave idempotence false.
+	 * openWorldHint is true conservatively because some tools contact external
+	 * URLs or providers supplied by the site or caller.
+	 *
+	 * @param string $tool_name Registered MCP tool name.
+	 * @return array<string, bool|string>
+	 */
+	public static function get_tool_annotations($tool_name) {
+		$read_only = self::is_read_only_tool($tool_name);
+		$label = preg_replace('/^wordpress_/', '', strtolower((string) $tool_name));
+		$label = ucwords(str_replace('_', ' ', (string) $label));
+
+		return [
+			'title' => $label,
+			'readOnlyHint' => $read_only,
+			'destructiveHint' => !$read_only,
+			'idempotentHint' => $read_only,
+			'openWorldHint' => true,
+		];
 	}
 }

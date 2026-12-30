@@ -49,9 +49,12 @@ class Metasync_CSS_Minifier {
             return $tag;
         }
 
-        // Only process local files
+        // Only process local static stylesheets. PHP-backed URLs
+        // (admin-ajax.php endpoints, style.php files) resolve to real files
+        // on disk; without the source-file check their raw source would be
+        // read and published at a public cache URL.
         $local_path = $this->url_to_local_path($href);
-        if (!$local_path || !file_exists($local_path)) {
+        if (!$local_path || !Metasync_Minification_Cache::is_allowed_source_file($local_path, 'css')) {
             return $tag;
         }
 

@@ -362,6 +362,13 @@ class Metasync_Admin
         # Add admin-post handler for exporting whitelabel settings (file download)
         add_action('admin_post_metasync_export_whitelabel_settings', array($this, 'handle_export_whitelabel_settings'));
 
+        # Settings Transfer (export/import between sites): AJAX + file download
+        add_action('wp_ajax_metasync_settings_transfer_export', array($this, 'ajax_settings_transfer_export'));
+        add_action('wp_ajax_metasync_settings_transfer_preview', array($this, 'ajax_settings_transfer_preview'));
+        add_action('wp_ajax_metasync_settings_transfer_apply', array($this, 'ajax_settings_transfer_apply'));
+        add_action('wp_ajax_metasync_settings_transfer_undo', array($this, 'ajax_settings_transfer_undo'));
+        add_action('admin_post_metasync_export_settings_file', array($this, 'handle_export_settings_file'));
+
         # Media Optimization AJAX handlers
         add_action('wp_ajax_metasync_optimize_single_image', array($this, 'ajax_optimize_single_image'));
         add_action('wp_ajax_metasync_revert_single_image', array($this, 'ajax_revert_single_image'));
@@ -920,6 +927,14 @@ class Metasync_Admin
                 'all'
             );
 
+            wp_enqueue_style(
+                $this->plugin_name . '-settings-transfer',
+                plugin_dir_url(__FILE__) . 'css/metasync-settings-transfer.css',
+                array($this->plugin_name . '-dashboard'),
+                $this->version,
+                'all'
+            );
+
             // Enqueue 3-column layout CSS
             wp_enqueue_style(
                 $this->plugin_name . '-layout',
@@ -995,6 +1010,29 @@ class Metasync_Admin
                 array('jquery'),
                 $this->version,
                 true
+            );
+
+            // Settings Transfer (export/import between sites), Advanced tab.
+            wp_enqueue_script(
+                $this->plugin_name . '-settings-transfer',
+                plugin_dir_url(__FILE__) . 'js/metasync-settings-transfer.js',
+                array('jquery'),
+                $this->version,
+                true
+            );
+            wp_localize_script(
+                $this->plugin_name . '-settings-transfer',
+                'metasyncSettingsTransfer',
+                array(
+                    'ajaxUrl' => admin_url('admin-ajax.php'),
+                    'fileExportUrl' => function_exists('wp_nonce_url')
+                        ? wp_nonce_url(
+                            admin_url('admin-post.php?action=metasync_export_settings_file'),
+                            'metasync_export_settings_file'
+                        )
+                        : admin_url('admin-post.php?action=metasync_export_settings_file'),
+                    'nonce' => wp_create_nonce('metasync_settings_transfer'),
+                )
             );
 
             // Keeps core's admin-menu pinning in step with pages whose height
@@ -4844,6 +4882,103 @@ class Metasync_Admin
     }
 
     /**
+     * Render the Settings Transfer section (export/import between sites)
+     * on the Advanced tab. Markup only; behaviour lives in
+     * admin/js/metasync-settings-transfer.js.
+     */
+    public function render_settings_transfer_section() {
+        if (!current_user_can('manage_options')) {
+            return;
+        }
+        if (!class_exists('Metasync_Settings_Transfer')) {
+            require_once plugin_dir_path(dirname(__FILE__)) . 'includes/class-metasync-settings-transfer.php';
+        }
+        $groups = Metasync_Settings_Transfer::groups();
+        $snapshots = Metasync_Settings_Transfer::list_snapshots();
+        ?>
+        <div class="metasync-st">
+            <div class="metasync-st-panel">
+                <div class="metasync-st-panel-heading">
+                    <div>
+                        <h4><span class="dashicons dashicons-upload" aria-hidden="true"></span> Export settings</h4>
+                        <p class="description">Choose the settings you want to copy to another site.</p>
+                    </div>
+                    <span class="metasync-st-step">1</span>
+                </div>
+
+                <label for="metasync-st-preset" class="metasync-st-label">Settings to export</label>
+                <select id="metasync-st-preset" class="metasync-st-preset">
+                    <option value="recommended">Recommended settings</option>
+                    <option value="all">All transferable settings</option>
+                    <option value="custom">Choose specific settings</option>
+                </select>
+
+                <details id="metasync-st-custom" class="metasync-st-custom">
+                    <summary>Choose specific settings</summary>
+                    <fieldset id="metasync-st-groups" class="metasync-st-group-list">
+                        <legend class="screen-reader-text">Settings groups to export</legend>
+                        <?php foreach ($groups as $group_id => $group) : ?>
+                            <label class="metasync-st-group-option">
+                                <input type="checkbox"
+                                       class="metasync-st-group"
+                                       value="<?php echo esc_attr($group_id); ?>"
+                                       data-default-on="<?php echo !empty($group['default_on']) ? '1' : '0'; ?>"
+                                       <?php checked(!empty($group['default_on'])); ?> />
+                                <span><?php echo esc_html($group['label']); ?></span>
+                            </label>
+                        <?php endforeach; ?>
+                    </fieldset>
+                    <p class="description metasync-st-selection-count" id="metasync-st-selection-count" aria-live="polite"></p>
+                </details>
+
+                <p class="description metasync-st-never">Never included: API keys and other credentials, the whitelabel settings password, redirect rules, 404 logs, and verification codes.</p>
+                <div class="metasync-st-actions">
+                    <button type="button" class="button button-primary" id="metasync-st-generate">Generate token</button>
+                    <a class="button" id="metasync-st-download" href="#" style="display:none;">Download .json file</a>
+                </div>
+                <div id="metasync-st-export" class="metasync-st-status" role="status" aria-live="polite"></div>
+                <details id="metasync-st-token-wrap" class="metasync-st-token-wrap" style="display:none;">
+                    <summary>Show generated token</summary>
+                    <label for="metasync-st-token" class="screen-reader-text">Generated settings token</label>
+                    <textarea id="metasync-st-token" rows="5" readonly></textarea>
+                    <button type="button" class="button" id="metasync-st-copy">Copy token</button>
+                </details>
+            </div>
+
+            <div class="metasync-st-panel" id="metasync-st-import">
+                <div class="metasync-st-panel-heading">
+                    <div>
+                        <h4><span class="dashicons dashicons-download" aria-hidden="true"></span> Import settings</h4>
+                        <p class="description">Review every change before applying it to this site.</p>
+                    </div>
+                    <span class="metasync-st-step">2</span>
+                </div>
+                <div class="notice notice-warning inline metasync-st-warning"><p><strong>Review before applying:</strong> imported settings are treated as untrusted until you preview them.</p></div>
+                <label for="metasync-st-import-token" class="metasync-st-label">Paste a settings token</label>
+                <textarea id="metasync-st-import-token" rows="4"
+                          placeholder="Paste the settings token here"></textarea>
+                <p class="metasync-st-or">or upload a .json export</p>
+                <label for="metasync-st-import-file" class="button metasync-st-file-label">Choose a .json file</label>
+                <input type="file" id="metasync-st-import-file" accept="application/json,.json" />
+                <p class="description" id="metasync-st-file-name">No file selected</p>
+                <button type="button" class="button button-secondary" id="metasync-st-preview" aria-busy="false">
+                    <span class="metasync-st-preview-label">Parse &amp; preview</span>
+                    <span class="metasync-st-spinner" aria-hidden="true"></span>
+                </button>
+                <div class="metasync-st-status" role="status" aria-live="polite"></div>
+
+                <div id="metasync-st-preview-wrap" class="metasync-st-output" style="display:none;"></div>
+                <div id="metasync-st-result-wrap" class="metasync-st-output" style="display:none;"></div>
+                <div class="metasync-st-undo-row">
+                    <button type="button" class="button" id="metasync-st-undo" <?php disabled($snapshots === array()); ?>>Undo last import</button>
+                    <span class="description">Restores values captured before the last import; kept for 24 hours.</span>
+                </div>
+            </div>
+        </div>
+        <?php
+    }
+
+    /**
      * Render reset settings section for Advanced tab accordion
      */
     /**
@@ -6804,6 +6939,35 @@ class Metasync_Admin
     public function handle_export_whitelabel_settings()
     {
         Metasync_Admin_Ajax::instance()->handle_export_whitelabel_settings();
+    }
+
+    /**
+     * Settings Transfer: AJAX handlers + JSON file download delegate to
+     * Metasync_Admin_Ajax (nonce/capability checks live there).
+     */
+    public function ajax_settings_transfer_export()
+    {
+        Metasync_Admin_Ajax::instance()->ajax_settings_transfer_export();
+    }
+
+    public function ajax_settings_transfer_preview()
+    {
+        Metasync_Admin_Ajax::instance()->ajax_settings_transfer_preview();
+    }
+
+    public function ajax_settings_transfer_apply()
+    {
+        Metasync_Admin_Ajax::instance()->ajax_settings_transfer_apply();
+    }
+
+    public function ajax_settings_transfer_undo()
+    {
+        Metasync_Admin_Ajax::instance()->ajax_settings_transfer_undo();
+    }
+
+    public function handle_export_settings_file()
+    {
+        Metasync_Admin_Ajax::instance()->handle_export_settings_file();
     }
 
 

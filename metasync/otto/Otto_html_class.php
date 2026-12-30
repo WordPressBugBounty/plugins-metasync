@@ -3826,42 +3826,34 @@ Class Metasync_otto_html{
     }
 
     /**
-     * Apply the per-post "Social Media & Open Graph" meta box precedence over OTTO.
+     * Resolve the merged social-card tag set for the current singular post.
      *
-     * Precedence per tag: an explicit meta box value set by the user wins over OTTO;
-     * a field left blank falls back to OTTO's value; if OTTO also has none, a sensible
-     * default fills the gap. Mirrors how the custom SEO sidebar values take priority
-     * over OTTO (see do_header_replacements()).
+     * Shared by apply_metabox_og_precedence() (full OTTO render) and
+     * apply_throttled_social_card() (throttled bot hits), so the
+     * throttled card is tag-for-tag the one the full render produced: same
+     * customer-vs-OTTO precedence, same meta-box defaults, same twitter
+     * inheritance. One resolver, one order — call sites must not restate it.
      *
-     * Runs *after* deduplicate_og_twitter_tags(), and only within <head>. For a field the
-     * user explicitly set it removes any existing tag (OTTO's) and re-adds the user's
-     * value; for the rest it only adds a tag when absent — so OTTO stays authoritative
-     * where the user left a field blank and no duplicate is produced. OTTO never emits an
-     * og:image, so this also surfaces a user-set social image on an OTTO-managed page.
-     *
-     * Only applies to singular posts/pages: the meta box values are per-post, and on
-     * archives/home get_queried_object_id() can return a term or user id.
-     *
-     * @param  string $html Full HTML document (post-dedup).
-     * @return string
+     * @return array{tags: array, defaults: array}|null Null when per-post OG
+     *               does not apply (non-singular, no post, meta box opt-out).
      */
-    private function apply_metabox_og_precedence($html) {
+    private function resolve_metabox_social_tags() {
         if (!function_exists('get_queried_object_id') || !function_exists('is_singular')) {
-            return $html;
+            return null;
         }
         # Per-post OG only applies to singular posts/pages. On archives/home the queried
         # object id can be a term or user id, which must not be read as post meta.
         if (!is_singular()) {
-            return $html;
+            return null;
         }
         $post_id = get_queried_object_id();
         if (!$post_id) {
-            return $html;
+            return null;
         }
 
         # Respect the meta box opt-out (only an explicit '0' disables it)
         if (get_post_meta($post_id, '_metasync_og_enabled', true) === '0') {
-            return $html;
+            return null;
         }
 
         # Explicit (user-typed) meta box values. A non-empty value means the user set
@@ -4001,8 +3993,50 @@ Class Metasync_otto_html{
             ['name',     'twitter:image:alt',   $tw_image_alt_set, false, $tw_image_alt_set !== ''],
         ];
 
-        # Operate only within <head> so meta tags in the body are never touched.
-        if (!preg_match('/(<head\b[^>]*>)(.*?)(<\/head>)/is', $html, $hm)) {
+        return ['tags' => $tags, 'defaults' => $defaults];
+    }
+
+    /**
+     * Apply the per-post "Social Media & Open Graph" meta box precedence over OTTO.
+     *
+     * Precedence per tag: an explicit meta box value set by the user wins over OTTO;
+     * a field left blank falls back to OTTO's value; if OTTO also has none, a sensible
+     * default fills the gap. Mirrors how the custom SEO sidebar values take priority
+     * over OTTO (see do_header_replacements()).
+     *
+     * Runs *after* deduplicate_og_twitter_tags(), and only within <head>. For a field the
+     * user explicitly set it removes any existing tag (OTTO's) and re-adds the user's
+     * value; for the rest it only adds a tag when absent — so OTTO stays authoritative
+     * where the user left a field blank and no duplicate is produced. OTTO never emits an
+     * og:image, so this also surfaces a user-set social image on an OTTO-managed page.
+     *
+     * Only applies to singular posts/pages: the meta box values are per-post, and on
+     * archives/home get_queried_object_id() can return a term or user id.
+     *
+     * @param  string $html            Full HTML document (post-dedup).
+     * @param  string $preferred_title Effective title to gap-fill og:title /
+     *                                 twitter:title with when a third-party
+     *                                 plugin's copy was suppressed. Empty on
+     *                                 a full render (read from the rendered
+     *                                 <head> there, where OTTO rewrote it);
+     *                                 the throttled pass passes the live
+     *                                 payload's title, whose <head> was never
+     *                                 rewritten.
+     * @return string
+     */
+    private function apply_metabox_og_precedence($html, $preferred_title = '') {
+        $resolved = $this->resolve_metabox_social_tags();
+        if ($resolved === null) {
+            return $html;
+        }
+        $tags     = $resolved['tags'];
+        $defaults = $resolved['defaults'];
+
+        # Operate only within <head> so meta tags in the body are never
+        # touched. The open tag is matched quoted-attribute-aware, the same
+        # shape replace_title_in_head() uses, so a '>' inside a quoted head
+        # attribute cannot truncate the capture.
+        if (!preg_match('/(<head\b(?:(?:"[^"]*"|\'[^\']*\'|[^>"\'])*)?>)(.*?)(<\/head>)/is', $html, $hm)) {
             return $html;
         }
         $head = $hm[2];
@@ -4047,15 +4081,21 @@ Class Metasync_otto_html{
         # all title filters have run; the staging value can be older than the rendered title.
         $otto_effective_title = '';
         if ($seo_plugin_active) {
-            $handler = Metasync_SEO_Conflict_Handler::get_instance();
-            # Read from <head> only: the old document-wide regex could pick up
-            # the first inline SVG's accessibility <title> on title-less pages
-            # and turn it into the social title (WP-1086).
-            $head_title = $this->read_title_from_head($html);
-            if ($handler->otto_has_live_suggestions()
-                && $head_title !== ''
-            ) {
-                $otto_effective_title = trim(wp_strip_all_tags(html_entity_decode($head_title, ENT_QUOTES, 'UTF-8')));
+            if (trim((string) $preferred_title) !== '') {
+                # Throttled pass: the live payload's title is the value the
+                # first request's render rewrote the document title to.
+                $otto_effective_title = trim(wp_strip_all_tags(html_entity_decode($preferred_title, ENT_QUOTES, 'UTF-8')));
+            } else {
+                $handler = Metasync_SEO_Conflict_Handler::get_instance();
+                # Read from <head> only: the old document-wide regex could pick up
+                # the first inline SVG's accessibility <title> on title-less pages
+                # and turn it into the social title (WP-1086).
+                $head_title = $this->read_title_from_head($html);
+                if ($handler->otto_has_live_suggestions()
+                    && $head_title !== ''
+                ) {
+                    $otto_effective_title = trim(wp_strip_all_tags(html_entity_decode($head_title, ENT_QUOTES, 'UTF-8')));
+                }
             }
         }
 
@@ -4095,6 +4135,211 @@ Class Metasync_otto_html{
     }
 
     /**
+     * Emit the merged social card for a THROTTLED bot request.
+     *
+     * The render throttle skips OTTO's expensive DOM rewrite; it must never
+     * skip the og:/twitter: tags the card is made of. Before this pass a
+     * repeat social-crawler hit inside the 5-minute window got a page with
+     * no social tags at all — OTTO's full render wasn't running and
+     * MetaSync's own emitter had stood down on otto_owns_og() — so share
+     * previews broke on the second crawl (Facebook fell back to the site
+     * logo on seejh.ai).
+     *
+     * Re-runs exactly the regex-level social passes the full render runs,
+     * in the same order, against the same inputs:
+     *   1. inject OTTO's og:/twitter: values from the live suggestions
+     *      payload (same tag format and insertion point as the render's
+     *      string replacement path),
+     *   2. deduplicate_og_twitter_tags() — the same keeper precedence,
+     *      so third-party/theme duplicates collapse the same way,
+     *   3. apply_metabox_og_precedence() — the same customer-vs-OTTO
+     *      resolution via resolve_metabox_social_tags(), including the
+     *      third-party title gap-fill pairing.
+     * No API call, no DOM parse, no DOM rewrite. Non-singular requests run
+     * steps 1-2 only, exactly like the full render, whose metabox pass is
+     * singular-only by design.
+     *
+     * Every stage degrades to the previous stage's output on a regex
+     * failure: a throttled crawler must never receive a broken page.
+     *
+     * @param  string|false $html        Final HTML from the buffer
+     *                                 (ob_get_clean() returns false on
+     *                                 failure; the guard below then degrades
+     *                                 to the plain page).
+     * @param  array|false  $suggestions Live OTTO suggestions payload for
+     *                                 this URL, or false when there is none
+     *                                 (Metasync_SEO_Conflict_Handler::get_live_suggestions()).
+     * @return string
+     */
+    public function apply_throttled_social_card($html, $suggestions) {
+        if (!is_string($html) || $html === '') {
+            return $html;
+        }
+        if (!is_array($suggestions)) {
+            # No live suggestions: nothing OTTO-side to merge. MetaSync's own
+            # emitters have produced the same head they produce on any request,
+            # so leave it alone.
+            return $html;
+        }
+        # Same oversized/unprocessable-document guard the render passes use:
+        # above the limit OTTO declines the document, and the throttled hit
+        # must degrade the same way — plain page, no buffering work.
+        if (class_exists('Metasync_Otto_Render_Strategy')
+            && !Metasync_Otto_Render_Strategy::is_document_processable(strlen($html))) {
+            return $html;
+        }
+
+        # Both callees carry their own preg-failure fallbacks and return
+        # string; re-checking here is dead weight (phpstan baseline parity).
+        $injected = $this->inject_throttled_og_values($html, $suggestions);
+
+        $deduped = $this->deduplicate_og_twitter_tags($injected);
+
+        # The metabox pass reads the effective title from the rendered
+        # <head><title> — correct on a full render, where OTTO rewrote it, but
+        # stale on a throttled hit, where the throttle skipped that rewrite.
+        # Hand it the live payload's title suggestion so the suppression
+        # gap-fill pairs with the same value the first request used.
+        $preferred_title = '';
+        foreach ((array) ($suggestions['header_replacements'] ?? []) as $item) {
+            if (is_array($item) && ($item['type'] ?? '') === 'title') {
+                $candidate = $item['recommended_value'] ?? $item['value'] ?? '';
+                if (is_string($candidate) && trim($candidate) !== '') {
+                    $preferred_title = $candidate;
+                    break;
+                }
+            }
+        }
+
+        return $this->apply_metabox_og_precedence($deduped, $preferred_title);
+    }
+
+    /**
+     * Insert OTTO's og:/twitter: values from the suggestions payload into
+     * the head, for the throttled social-card pass.
+     *
+     * Mirrors the render's string replacement path: same <meta> format, same
+     * htmlspecialchars() escaping, same insertion point (immediately after
+     * <head>). It only INSERTS; the dedup pass that follows collapses the
+     * pre-existing theme/third-party copy of each tag, keeping this one —
+     * the full render achieves the same result by replacing in place.
+     *
+     * Only og:* property values and twitter:* name values are injected; the
+     * document title, meta description, canonical and other payload items
+     * are the full render's scope, not the social card's.
+     *
+     * @param  string $html        Full HTML document.
+     * @param  array  $suggestions Live OTTO suggestions payload.
+     * @return string The document unchanged when there is nothing to inject
+     *                or no <head> to inject into.
+     */
+    private function inject_throttled_og_values($html, $suggestions) {
+        if (empty($suggestions['header_replacements']) || !is_array($suggestions['header_replacements'])) {
+            return $html;
+        }
+
+        # Only the card's own keys are injected, and only under the attribute
+        # the dedup pass collapses (og:→property, twitter:→name): the dedup
+        # lists and the precedence pass below define the card's scope, and a
+        # payload key outside them (og:image:alt, twitter:creator, a twitter:
+        # key delivered under property) has neither dedup nor precedence here
+        # — inserting it would duplicate whatever the theme or a third-party
+        # SEO plugin already printed, where the first request's DOM render
+        # replaces that tag in place. Out of the card, out of the throttle.
+        $card_keys = [
+            'property' => [
+                'og:title', 'og:description', 'og:url', 'og:type',
+                'og:locale', 'og:site_name', 'og:image',
+            ],
+            'name' => [
+                'twitter:title', 'twitter:description', 'twitter:card',
+                'twitter:image', 'twitter:site',
+            ],
+        ];
+
+        $additions = '';
+        foreach ($suggestions['header_replacements'] as $item) {
+            if (!is_array($item) || ($item['type'] ?? '') !== 'meta') {
+                continue;
+            }
+            # Same attribute choice as the render's create_metatag(): an item's
+            # property key wins, its name key is the fallback.
+            $property = isset($item['property']) && is_string($item['property']) ? $item['property'] : '';
+            $name     = isset($item['name']) && is_string($item['name']) ? $item['name'] : '';
+            $attr     = $property ? 'property' : 'name';
+            $key      = $property ? $property : $name;
+            if ($key === '') {
+                continue;
+            }
+            $is_card_key = in_array($key, $card_keys[$attr], true);
+            # Keys outside the dedup lists still belong to the card when they
+            # carry the og:/twitter: prefix (og:image:alt, twitter:creator,
+            # a twitter: key delivered under property, ...): the first
+            # request's render injects them, so the throttled hit must too.
+            # The dedup pass cannot collapse them, so remove every existing
+            # tag of that key first — remove-then-insert is dedup by
+            # construction.
+            if (!$is_card_key && stripos($key, 'og:') !== 0 && stripos($key, 'twitter:') !== 0) {
+                continue;
+            }
+            $value = $item['recommended_value'] ?? $item['value'] ?? '';
+            if (!is_scalar($value)) {
+                continue;
+            }
+            $value = (string) $value;
+            # empty() on purpose: the render's replacement paths skip a value
+            # of "0" too (empty($value)), and the throttled card must match the
+            # first request tag-for-tag — including what it leaves out.
+            if (empty($value) || trim($value) === '') {
+                continue;
+            }
+            if (!$is_card_key) {
+                $stripped = preg_replace(
+                    '/<meta\s[^>]*' . $attr . '\s*=\s*(["\'])' . preg_quote($key, '/') . '\1[^>]*>\s*/i',
+                    '',
+                    $html
+                );
+                if (is_string($stripped)) {
+                    $html = $stripped;
+                }
+            }
+            # Escape flags copy the render's replacement paths exactly
+            # (plain ENT_QUOTES): a throttled hit must be tag-for-tag the
+            # first request's card, so the two paths cannot diverge on any
+            # input, including invalid UTF-8.
+            $new_value = htmlspecialchars($value, ENT_QUOTES, 'UTF-8');
+            # data-otto="true" is the marker the render's injected tags carry
+            # and the dedup keeper prefers; without it the admin sidebar's
+            # data-metasync-otto tag (which contains the substring
+            # data-otto) would win dedup over the freshly injected value.
+            $additions .= '<meta ' . $attr . '="' . htmlspecialchars($key, ENT_QUOTES, 'UTF-8')
+                . '" content="' . $new_value . '" data-otto="true">' . "\n";
+        }
+
+        if ($additions === '') {
+            return $html;
+        }
+
+        $count = 0;
+        # Quoted-attribute-aware head open tag, the same shape
+        # replace_title_in_head() uses: a plain [^>]* stops at the first
+        # '>' inside a quoted attribute (<head data-config="a>b">) and
+        # would splice the tags into the middle of that tag, after which
+        # the browser drops the whole head.
+        $out = preg_replace_callback(
+            '/(<head\b(?:(?:"[^"]*"|\'[^\']*\'|[^>"\'])*)?>)/i',
+            function ($m) use ($additions) {
+                return $m[1] . "\n" . $additions;
+            },
+            $html,
+            1,
+            $count
+        );
+
+        return ($count > 0 && is_string($out)) ? $out : $html;
+    }
+
+    /**
      * Deduplicate meta tags by a specific attribute (property= or name=).
      *
      * This runs before the metabox precedence pass. When several tags share
@@ -4110,7 +4355,7 @@ Class Metasync_otto_html{
     private function deduplicate_meta_by_attr($html, $attr_name, $attr_val) {
         $escaped = preg_quote($attr_val, '/');
         # Match all <meta> tags with this attribute value (both attr orderings)
-        $pattern = '/<meta\s[^>]*' . preg_quote($attr_name, '/') . '\s*=\s*["\']' . $escaped . '["\'][^>]*\/?>/i';
+        $pattern = '/<meta\s[^>]*(?<![-\w])' . preg_quote($attr_name, '/') . '\s*=\s*["\']' . $escaped . '["\'][^>]*\/?>/i';
 
         if (preg_match_all($pattern, $html, $matches) <= 1) {
             return $html; # 0 or 1 — nothing to deduplicate
@@ -4184,7 +4429,7 @@ Class Metasync_otto_html{
         # Match <meta ... name="description" ...> in either attribute order.
         # [^>]* is bounded to a single tag; name="twitter:description" is NOT matched
         # because the opening quote must be immediately followed by "description".
-        $pattern = '/<meta\s[^>]*name\s*=\s*["\']description["\'][^>]*\/?>/i';
+        $pattern = '/<meta\s[^>]*(?<![-\w])name\s*=\s*["\']description["\'][^>]*\/?>/i';
 
         if (preg_match_all($pattern, $html, $matches) <= 1) {
             return $html; # 0 or 1 — nothing to deduplicate
@@ -4310,7 +4555,7 @@ Class Metasync_otto_html{
      * @return string HTML with at most one canonical tag.
      */
     private function deduplicate_canonical_tags($html) {
-        $pattern = '/<link\s[^>]*rel=["\']canonical["\'][^>]*\/?>/i';
+        $pattern = '/<link\s[^>]*(?<![-\w])rel=["\']canonical["\'][^>]*\/?>/i';
 
         if (preg_match_all($pattern, $html, $matches) <= 1) {
             return $html;

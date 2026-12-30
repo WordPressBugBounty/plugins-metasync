@@ -3266,7 +3266,14 @@ class Metasync_Settings_Registration
             $stored_password = $new_input['whitelabel']['settings_password'] ?? '';
             $has_password = is_string($stored_password) && $stored_password !== '';
             $has_recovery_email = !empty($new_input['whitelabel']['recovery_email']);
-            if ($has_password && !$has_recovery_email) {
+            if ($has_password && !$has_recovery_email && !self::$allow_recovery_password_write) {
+                // Form saves require a recovery email with a password.
+                // Trusted in-request writers (whitelabel ZIP import, password
+                // recovery, reset-restore, settings-transfer import) hold
+                // the recovery-password authorization; they write through
+                // this sanitizer on every update_option() and must not have
+                // the stored lock stripped just because the site has no
+                // recovery email on file.
                 add_settings_error(
                     'metasync_messages',
                     'metasync_message',

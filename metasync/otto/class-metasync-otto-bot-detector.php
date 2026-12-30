@@ -57,7 +57,10 @@ class Metasync_Otto_Bot_Detector {
      *                  cannot affect rankings, and their crawl volume is high
      *                  enough that exempting them would defeat the throttle.
      *   social_media   Throttled. Share-preview crawlers read the OG/Twitter
-     *                  tags, which the throttled response still contains.
+     *                  tags, which the throttled response still carries:
+     *                  metasync_otto_emit_throttled_social_card()
+     *                  re-serves the merged social card without OTTO's
+     *                  DOM rewrite.
      *   archiver       Throttled. Snapshot/AI-training crawlers do not influence
      *                  ranking for this site.
      *   generic        Throttled. Unrecognized or low-value crawlers.

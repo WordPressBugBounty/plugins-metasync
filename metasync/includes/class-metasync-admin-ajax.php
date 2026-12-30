@@ -1702,4 +1702,335 @@ class Metasync_Admin_Ajax
 
         return Metasync::get_effective_plugin_name() . ' AI';
     }
+
+    // -------------------------------------------------------------------------
+    // Settings Transfer (export/import plugin settings between sites)
+    //
+    // Every handler checks the settings-transfer nonce AND both capability
+    // gates before touching the engine; the engine re-checks the sensitive
+    // gates (whitelabel lock, manage_options for roles) server-side.
+    // -------------------------------------------------------------------------
+
+    /**
+     * Capability gate shared by all settings-transfer operations.
+     * Mirrors the existing AJAX handlers: manage_options plus the plugin's
+     * own access check.
+     */
+    private function settings_transfer_authorize()
+    {
+        if (!current_user_can('manage_options') || !Metasync::current_user_has_plugin_access()) {
+            wp_send_json_error(array('message' => 'Insufficient permissions to transfer plugin settings.'));
+        }
+        if (!isset($_POST['nonce'])
+            || !wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['nonce'])), 'metasync_settings_transfer')) {
+            wp_send_json_error(array('message' => 'Security check failed. Reload the page and try again.'));
+        }
+    }
+
+    /**
+     * Load the transfer engine (once per request).
+     */
+    private function settings_transfer_engine()
+    {
+        if (!class_exists('Metasync_Settings_Transfer')) {
+            require_once __DIR__ . '/class-metasync-settings-transfer.php';
+        }
+    }
+
+    /**
+     * Selected group ids from the request (POST or GET query), filtered to
+     * known groups.
+     *
+     * @param string $empty_fallback What an empty selection means: 'none'
+     *                               (caller errors out), 'default_on' (the
+     *                               default-on groups), or 'all'. An
+     *                               unchecked-everything UI selection must
+     *                               NEVER silently mean "everything".
+     * @return string[]
+     */
+    private function settings_transfer_selected_groups($empty_fallback = 'none')
+    {
+        $this->settings_transfer_engine();
+        $known = Metasync_Settings_Transfer::group_ids();
+        $raw = array();
+        if (isset($_POST['groups']) && is_array($_POST['groups'])) {
+            $raw = wp_unslash($_POST['groups']);
+        } elseif (isset($_GET['groups']) && is_array($_GET['groups'])) {
+            $raw = wp_unslash($_GET['groups']);
+        }
+        $selected = array();
+        foreach ($raw as $group) {
+            $group = sanitize_key(is_array($group) ? '' : (string) $group);
+            if (in_array($group, $known, true)) {
+                $selected[] = $group;
+            }
+        }
+        if ($selected !== array()) {
+            return $selected;
+        }
+        if ($empty_fallback === 'all') {
+            return $known;
+        }
+        if ($empty_fallback === 'default_on') {
+            return Metasync_Settings_Transfer::default_on_group_ids();
+        }
+        return array();
+    }
+
+    /**
+     * AJAX: build and return the paste token for the selected groups.
+     */
+    public function ajax_settings_transfer_export()
+    {
+        $this->settings_transfer_authorize();
+        $this->settings_transfer_engine();
+
+        $selected = $this->settings_transfer_selected_groups('none');
+        if ($selected === array()) {
+            wp_send_json_error(array('message' => 'Select at least one settings group to export.'));
+        }
+        $payload = Metasync_Settings_Transfer::build_payload($selected);
+        $token = Metasync_Settings_Transfer::encode_token($payload);
+        if (is_wp_error($token)) {
+            wp_send_json_error(array('message' => $token->get_error_message()));
+        }
+
+        if (class_exists('Metasync_PostHog')) {
+            Metasync_PostHog::feature('settings_export_generated', array(
+                'groups' => array_keys($payload['groups']),
+                'size_kb' => (int) ceil(strlen($token) / 1024),
+                'has_whitelabel' => isset($payload['groups']['whitelabel_branding']),
+                'format' => 'token',
+                'channel' => 'ui',
+            ));
+        }
+
+        wp_send_json_success(array(
+            'token' => $token,
+            'groups' => array_keys($payload['groups']),
+            'size_kb' => (int) ceil(strlen($token) / 1024),
+        ));
+    }
+
+    /**
+     * admin-post: download the export as a pretty JSON file (nonce via GET
+     * or POST, mirroring the whitelabel export download).
+     */
+    public function handle_export_settings_file()
+    {
+        if (!current_user_can('manage_options') || !Metasync::current_user_has_plugin_access()) {
+            wp_die(esc_html__('You are not allowed to export plugin settings.', 'metasync'));
+        }
+        $nonce = '';
+        if (isset($_POST['_wpnonce'])) {
+            $nonce = sanitize_text_field(wp_unslash($_POST['_wpnonce']));
+        } elseif (isset($_GET['_wpnonce'])) {
+            $nonce = sanitize_text_field(wp_unslash($_GET['_wpnonce']));
+        }
+        if (empty($nonce) || !wp_verify_nonce($nonce, 'metasync_export_settings_file')) {
+            wp_die(esc_html__('Security check failed. Reload the page and try again.', 'metasync'));
+        }
+        $this->settings_transfer_engine();
+
+        // A bare download URL (no group parameters) exports the default-on
+        // groups, never "everything".
+        $selected = $this->settings_transfer_selected_groups('default_on');
+        if ($selected === array()) {
+            wp_die(esc_html__('Select at least one settings group to export.', 'metasync'));
+        }
+        $payload = Metasync_Settings_Transfer::build_payload($selected);
+        $json = wp_json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+        if (!is_string($json)) {
+            wp_die(esc_html__('The export could not be encoded.', 'metasync'));
+        }
+
+        if (class_exists('Metasync_PostHog')) {
+            Metasync_PostHog::feature('settings_export_generated', array(
+                'groups' => array_keys($payload['groups']),
+                'size_kb' => (int) ceil(strlen($json) / 1024),
+                'has_whitelabel' => isset($payload['groups']['whitelabel_branding']),
+                'format' => 'file',
+                'channel' => 'ui',
+            ));
+        }
+
+        $filename = 'metasync-settings-export-' . gmdate('Ymd-His') . '.json';
+        // Drop any output buffered before this handler (e.g. a stray UTF-8
+        // BOM from a misconfigured wp-config.php or another plugin's file):
+        // the download must contain nothing but the JSON document. Safe
+        // because the request exits right after the file is streamed.
+        while (ob_get_level() > 0) {
+            ob_end_clean();
+        }
+        nocache_headers();
+        header('Content-Type: application/json; charset=utf-8');
+        header('Content-Disposition: attachment; filename="' . $filename . '"');
+        header('Content-Length: ' . strlen($json));
+        echo $json; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- JSON export document, download only.
+        exit;
+    }
+
+    /**
+     * AJAX: parse a pasted token or uploaded JSON file, return the preview,
+     * store the validated payload in a single-use transient.
+     */
+    public function ajax_settings_transfer_preview()
+    {
+        $this->settings_transfer_authorize();
+        $this->settings_transfer_engine();
+
+        $input = '';
+        // Upload error codes first: on any error tmp_name is empty, so a
+        // size/limit failure must be reported as an upload problem, not as
+        // a missing token.
+        if (isset($_FILES['file']) && is_array($_FILES['file']) && !empty($_FILES['file']['error'])) {
+            wp_send_json_error(array('message' => 'The file upload failed (error code ' . (int) $_FILES['file']['error'] . '). Try again or paste the token instead.'));
+        }
+        if (!empty($_FILES['file']['tmp_name']) && is_uploaded_file($_FILES['file']['tmp_name'])) {
+            if ((int) $_FILES['file']['size'] > Metasync_Settings_Transfer::ENCODED_MAX_BYTES) {
+                wp_send_json_error(array('message' => 'The settings file is larger than the accepted limit.'));
+            }
+            $uploaded = file_get_contents($_FILES['file']['tmp_name']); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- upload stream, size-capped above
+            if (is_string($uploaded)) {
+                $input = $uploaded;
+            }
+        }
+        if ($input === '' && isset($_POST['token'])) {
+            $input = (string) wp_unslash($_POST['token']);
+        }
+
+        $validation = Metasync_Settings_Transfer::decode_input($input);
+        if (is_wp_error($validation)) {
+            if (class_exists('Metasync_PostHog')) {
+                Metasync_PostHog::feature('settings_import_failed', array('reason' => $validation->get_error_code(), 'stage' => 'parse', 'channel' => 'ui'));
+            }
+            wp_send_json_error(array('message' => $validation->get_error_message(), 'code' => $validation->get_error_code()));
+        }
+
+        $preview = Metasync_Settings_Transfer::compute_preview($validation);
+        $preview_id = Metasync_Settings_Transfer::store_preview($validation);
+
+        if (class_exists('Metasync_PostHog')) {
+            Metasync_PostHog::feature('settings_import_previewed', array(
+                'groups_present' => count(array_filter($preview, static function ($g) {
+                    return empty($g['absent']);
+                })),
+                'unknown_keys' => $validation['unknown_keys'],
+                'newer_version' => $validation['newer_version'] !== '' ? $validation['newer_version'] : null,
+                'whitelabel_locked' => Metasync_Settings_Transfer::target_has_whitelabel_lock(),
+                'channel' => 'ui',
+            ));
+        }
+
+        wp_send_json_success(array(
+            'preview_id' => $preview_id,
+            'source' => array(
+                'site_url' => $validation['payload']['site_url'],
+                'site_name' => $validation['payload']['site_name'],
+                'exported_at' => $validation['payload']['exported_at'],
+                'plugin_version' => $validation['payload']['plugin_version'],
+            ),
+            'unknown_groups' => $validation['unknown_groups'],
+            'unknown_keys' => $validation['unknown_keys'],
+            'newer_version' => $validation['newer_version'],
+            'preview' => $preview,
+        ));
+    }
+
+    /**
+     * AJAX: apply selected groups from a stored preview.
+     */
+    public function ajax_settings_transfer_apply()
+    {
+        $this->settings_transfer_authorize();
+        $this->settings_transfer_engine();
+
+        $preview_id = isset($_POST['preview_id']) ? sanitize_text_field(wp_unslash($_POST['preview_id'])) : '';
+        // Peek without consuming: a busy-mutex rejection must not burn the
+        // preview session; it is deleted only after a successful apply.
+        $validation = Metasync_Settings_Transfer::get_preview($preview_id);
+        if (is_wp_error($validation)) {
+            wp_send_json_error(array('message' => $validation->get_error_message()));
+        }
+
+        $selected = $this->settings_transfer_selected_groups('none');
+        if ($selected === array()) {
+            wp_send_json_error(array('message' => 'Select at least one group to import.'));
+        }
+
+        // Server-side whitelabel lock gate: applying branding on a locked
+        // target requires this site's own whitelabel password.
+        $args = array('channel' => 'ui', 'whitelabel_unlocked' => false);
+        if (in_array('whitelabel_branding', $selected, true) && Metasync_Settings_Transfer::target_has_whitelabel_lock()) {
+            $password = isset($_POST['whitelabel_password']) ? (string) wp_unslash($_POST['whitelabel_password']) : '';
+            $args['whitelabel_unlocked'] = ($password !== '' && Metasync::verify_whitelabel_password($password));
+            if (!$args['whitelabel_unlocked']) {
+                $selected = array_values(array_diff($selected, array('whitelabel_branding')));
+                $locked_notice = true;
+            }
+        }
+
+        if (class_exists('Metasync_PostHog')) {
+            Metasync_PostHog::feature('settings_import_started', array('groups_selected' => $selected, 'channel' => 'ui'));
+        }
+
+        $report = Metasync_Settings_Transfer::apply_groups($validation, $selected, $args);
+        if (is_wp_error($report)) {
+            if (class_exists('Metasync_PostHog')) {
+                Metasync_PostHog::feature('settings_import_failed', array('reason' => $report->get_error_code(), 'stage' => 'apply', 'channel' => 'ui'));
+            }
+            wp_send_json_error(array('message' => $report->get_error_message()));
+        }
+
+        if (isset($locked_notice)) {
+            $report['groups']['whitelabel_branding'] = array(
+                'status' => 'locked',
+                'detail' => 'Wrong whitelabel password: the branding group was not applied.',
+            );
+        }
+
+        if (class_exists('Metasync_PostHog')) {
+            Metasync_PostHog::feature('settings_import_completed', array(
+                'applied_groups' => count(array_filter($report['groups'], static function ($g) {
+                    return isset($g['status']) && $g['status'] === 'applied';
+                })),
+                'channel' => 'ui',
+                'snapshot_id' => $report['snapshot_id'],
+            ));
+        }
+
+        // Applied: the preview session is spent (single use).
+        Metasync_Settings_Transfer::consume_preview($preview_id);
+
+        wp_send_json_success($report);
+    }
+
+    /**
+     * AJAX: undo the most recent (or a specific) import from its snapshot.
+     */
+    public function ajax_settings_transfer_undo()
+    {
+        $this->settings_transfer_authorize();
+        $this->settings_transfer_engine();
+
+        $snapshot_id = isset($_POST['snapshot_id']) ? sanitize_text_field(wp_unslash($_POST['snapshot_id'])) : '';
+        if ($snapshot_id === '') {
+            $snapshots = Metasync_Settings_Transfer::list_snapshots();
+            if ($snapshots === array()) {
+                wp_send_json_error(array('message' => 'There is no recent import to undo (snapshots are kept for 24 hours).'));
+            }
+            $snapshot_id = $snapshots[0]['id'];
+        }
+
+        $result = Metasync_Settings_Transfer::undo_import($snapshot_id);
+        if (is_wp_error($result)) {
+            wp_send_json_error(array('message' => $result->get_error_message()));
+        }
+
+        if (class_exists('Metasync_PostHog')) {
+            Metasync_PostHog::feature('settings_import_undone', array('groups_restored' => $result['groups'], 'channel' => 'ui'));
+        }
+
+        wp_send_json_success($result);
+    }
 }

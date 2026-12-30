@@ -29,6 +29,7 @@
 if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
 	exit;
 }
+require_once __DIR__ . '/includes/class-metasync-activator.php';
 
 // Consent-gated churn signal. Sent first, while the consent option still
 // exists below; sends nothing when the site never opted in. The plugin main
@@ -68,31 +69,17 @@ function metasync_uninstall_cleanup() {
 	// Legacy instant-indexing option: holds the Google service-account JSON key.
 	delete_option( 'metasync_options_instant_indexing' );
 
-	if ( ! $delete_all_data ) {
-		return;
+	// Scheduled events are plugin-owned runtime state, not optional user data.
+	// Remove them even when the site did not opt into deleting stored data.
+	foreach ( Metasync_Activator::get_teardown_cron_hooks() as $cron_hook ) {
+		// wp_unschedule_hook, not wp_clear_scheduled_hook: several of these
+		// hooks are scheduled WITH args, and wp_clear_scheduled_hook with
+		// default empty args would silently keep those events in the cron option.
+		wp_unschedule_hook( $cron_hook );
 	}
 
-	// Scheduled events.
-	$cron_hooks = array(
-		'metasync_daily_cleanup',
-		'metasync_otto_js_check_event',
-		'metasync_process_otto_batch_cache_job',
-		'metasync_process_otto_crawl_url_job',
-		'metasync_sitemap_async_warmup_event',
-		'metasync_media_batch_optimize_cron',
-		'metasync_check_debug_limits',
-		'metasync_speed_cache_cleanup',
-		'metasync_bing_indexnow_submit_event',
-		'metasync_google_index_submit_event',
-		'metasync_ph_flush_rollups',
-	);
-	foreach ( $cron_hooks as $cron_hook ) {
-		// wp_unschedule_hook, not wp_clear_scheduled_hook: several of these
-		// hooks are scheduled WITH args (one IndexNow event per saved URL,
-		// per-URL otto crawl/batch jobs), and wp_clear_scheduled_hook with
-		// default empty args matches none of those events, silently keeping
-		// them in the cron option after uninstall.
-		wp_unschedule_hook( $cron_hook );
+	if ( ! $delete_all_data ) {
+		return;
 	}
 
 	// Custom tables.
@@ -136,8 +123,9 @@ function metasync_uninstall_cleanup() {
 	$wpdb->query( "DELETE FROM {$wpdb->postmeta} WHERE meta_key LIKE '\_metasync\_%' OR meta_key LIKE 'metasync\_%'" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery -- literal patterns, no user input.
 
 	// On-disk data directory (error logs, zipped logs, cache artifacts).
+	// Multisite handles this once after every site's consent is checked.
 	$metasync_data_dir = WP_CONTENT_DIR . '/metasync_data';
-	if ( is_dir( $metasync_data_dir ) ) {
+	if ( ! is_multisite() && is_dir( $metasync_data_dir ) ) {
 		metasync_uninstall_rrmdir( $metasync_data_dir );
 	}
 }
@@ -168,15 +156,25 @@ function metasync_uninstall_rrmdir( $dir ) {
 
 if ( is_multisite() ) {
 	$metasync_uninstall_site_ids = get_sites( array( 'fields' => 'ids', 'number' => 0 ) );
+	$metasync_uninstall_delete_shared_data = true;
 	foreach ( $metasync_uninstall_site_ids as $metasync_uninstall_site_id ) {
 		switch_to_blog( $metasync_uninstall_site_id );
 		try {
+			if ( 'yes' !== get_option( 'metasync_delete_data_on_uninstall', 'no' ) ) {
+				$metasync_uninstall_delete_shared_data = false;
+			}
 			metasync_uninstall_cleanup();
 		} finally {
 			restore_current_blog();
 		}
 	}
-	unset( $metasync_uninstall_site_ids, $metasync_uninstall_site_id );
+	if ( $metasync_uninstall_delete_shared_data ) {
+		$metasync_data_dir = WP_CONTENT_DIR . '/metasync_data';
+		if ( is_dir( $metasync_data_dir ) ) {
+			metasync_uninstall_rrmdir( $metasync_data_dir );
+		}
+	}
+	unset( $metasync_uninstall_site_ids, $metasync_uninstall_site_id, $metasync_uninstall_delete_shared_data, $metasync_data_dir );
 } else {
 	metasync_uninstall_cleanup();
 }

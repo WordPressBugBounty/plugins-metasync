@@ -15,7 +15,7 @@
  * Plugin Name:       Search Atlas SEO - OTTO AI SEO Automation for WordPress
  * Plugin URI:        https://searchatlas.com/
  * Description:       AI-powered SEO & GEO for WordPress: OTTO auto-optimizes meta, schema & content, and helps you rank on Google and in AI search.
- * Version:           2.7.11
+ * Version:           2.7.12
  * Requires at least: 6.3
  * Requires PHP:      8.1
  * Author:            Search Atlas
@@ -59,7 +59,7 @@ require_once __DIR__ . '/includes/class-metasync-seo-restore.php';
  * Start at version 1.0.0 and use SemVer - https://semver.org
  * Rename this for your plugin and update it as you release new versions.
  */
-$metasync_version = '2.7.11';
+$metasync_version = '2.7.12';
 define('METASYNC_VERSION', preg_match('/^\d+\.\d+/', $metasync_version) ? $metasync_version : '9.9.9');
 /**
  * Define the current required php version 
@@ -336,19 +336,11 @@ if (!metasync_is_non_metasync_admin_ajax()) {
  * The code that runs during plugin deactivation.
  * This action is documented in includes/class-metasync-deactivator.php
  */
-function deactivate_metasync()
+function deactivate_metasync($network_wide = false)
 {
-	Metasync_Deactivator::deactivate();
-    // class name is changed at class-db-migrations.php
+	Metasync_Deactivator::deactivate($network_wide);
+	// class name is changed at class-db-migrations.php
 	MetaSync_DBMigration::deactivation();
-
-	// Clear news/video sitemap caches
-	delete_transient('metasync_vsm_' . md5('news-sitemap.xml'));
-	delete_transient('metasync_vsm_' . md5('video-sitemap.xml'));
-	delete_option('metasync_sitemap_virtual_index');
-
-	// Clear OTTO JS detection cache so re-activation gets a fresh check
-	delete_transient('metasync_otto_js_detected');
 
 	// Consent-gated churn signal, fired last so tracking can never block the
 	// cleanup above. Uninstall tracking lives in uninstall.php; deactivation
@@ -528,6 +520,51 @@ function metasync_track_upgrade_failure($from, $to, $step)
 }
 
 /**
+ * Remove minification cache files that older versions may have generated from
+ * PHP-backed asset URLs. A failed or interrupted purge remains retryable.
+ */
+function metasync_purge_php_source_minification_cache(): void
+{
+	$status = get_option('metasync_speed_cache_php_source_purge_done', false);
+	if ('done' === $status) {
+		return;
+	}
+
+	$now = time();
+	if (is_array($status)) {
+		if ('verify' === ($status['state'] ?? '') && $now < (int) ($status['verify_after'] ?? 0)) {
+			return;
+		}
+		if ('failed' === ($status['state'] ?? '') && $now < (int) ($status['retry_after'] ?? 0)) {
+			return;
+		}
+		if ('running' === ($status['state'] ?? '') && $now - (int) ($status['started_at'] ?? 0) < 300) {
+			return;
+		}
+	}
+
+	if (false === $status) {
+		if (!add_option('metasync_speed_cache_php_source_purge_done', array('state' => 'running', 'started_at' => $now), '', false)) {
+			return;
+		}
+	} else {
+		update_option('metasync_speed_cache_php_source_purge_done', array('state' => 'running', 'started_at' => $now), false);
+	}
+
+	if (class_exists('Metasync_Minification_Cache') && Metasync_Minification_Cache::purge_all()) {
+		// Verify once after a short grace period so an in-flight legacy request
+		// that finishes after this purge cannot leave a stale source copy behind.
+		if (is_array($status) && 'verify' === ($status['state'] ?? '')) {
+			update_option('metasync_speed_cache_php_source_purge_done', 'done', false);
+		} else {
+			update_option('metasync_speed_cache_php_source_purge_done', array('state' => 'verify', 'verify_after' => $now + 60), false);
+		}
+	} else {
+		update_option('metasync_speed_cache_php_source_purge_done', array('state' => 'failed', 'retry_after' => $now + 300), false);
+	}
+}
+
+/**
  * Check for plugin updates and run migrations if needed
  */
 function check_metasync_updates()
@@ -538,6 +575,8 @@ function check_metasync_updates()
 
     $current_version = get_option('metasync_version', '0.0.0');
     $plugin_version = METASYNC_VERSION;
+
+	metasync_purge_php_source_minification_cache();
     
     // If versions don't match, run migration. Dev builds store the 9.9.9
     // placeholder version, which compares greater than every real release —
@@ -672,6 +711,7 @@ function check_metasync_updates()
             MetaSync_DBMigration::purge_legacy_linkgraph_credentials();
             update_option('metasync_linkgraph_credentials_purge_done', 'done', false);
         }
+
 
         // Migrate physical sitemap files on version update.
         metasync_migrate_physical_sitemaps();

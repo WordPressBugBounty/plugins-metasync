@@ -105,7 +105,6 @@ class Metasync_Activator
 	public static $cron_hooks = [
 		'metasync_sync_log_daily_cleanup',
 		'metasync_announce_cron',
-		'metasync_rate_limit_cleanup',
 		'metasync_heartbeat_cron_check',
 		'metasync_burst_heartbeat',
 		'metasync_check_debug_limits',
@@ -118,16 +117,56 @@ class Metasync_Activator
 		'metasync_process_seo_job',
 		'metasync_process_otto_crawl_url_job',
 		'metasync_process_otto_batch_cache_job',
+		'metasync_otto_pending_drainer',
 		'metasync_edge_cache_purge_drainer',
 		'metasync_host_blocking_check',
 		'metasync_host_blocking_weekly_check',
 		'metasync_sitemap_entries_rebuild',
-		// IndexNow auto-submit: one single event per saved URL, so deactivation
-		// must sweep them all (wp_unschedule_hook clears every args variant).
+		'metasync_headless_refresh_cron',
+		'metasync_seo_restore_cron',
+		'metasync_otto_js_check_event',
+		'metasync_repair_otto_excluded_schema',
+		'metasync_ph_flush_rollups',
+		// IndexNow auto-submit: one single event per saved URL, so cleanup
+		// must sweep every args variant.
 		'metasync_bing_indexnow_submit_event',
 		// Google Index auto-submit: same single-event-per-saved-post shape.
 		'metasync_google_index_submit_event',
 	];
+
+	/**
+	 * Legacy MetaSync WP-Cron hooks retained for teardown compatibility.
+	 * These hooks were scheduled by older releases but are no longer active.
+	 *
+	 * @var string[]
+	 */
+	public static $legacy_cron_hooks = [
+		'metasync_rate_limit_cleanup',
+		'metasync_sitemap_async_warmup_event',
+		'metasync_process_background_telemetry',
+		'metasync_process_file_queue',
+		'metasync_telemetry_queue_flush',
+	];
+
+	/**
+	 * Return the canonical MetaSync WP-Cron hooks.
+	 *
+	 * @return string[]
+	 */
+	public static function get_cron_hooks(): array
+	{
+		return self::$cron_hooks;
+	}
+
+	/**
+	 * Return all current and legacy MetaSync WP-Cron hooks to remove at teardown.
+	 *
+	 * @return string[]
+	 */
+	public static function get_teardown_cron_hooks(): array
+	{
+		return array_merge(self::$cron_hooks, self::$legacy_cron_hooks);
+	}
 
 	/**
 	 * Short Description. (use period)

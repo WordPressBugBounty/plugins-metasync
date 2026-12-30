@@ -66,12 +66,13 @@ class Metasync_SEO_Conflict_Handler {
     private $sync_cache = [];
 
     /**
-     * Cached result for whether OTTO has live transient-cached suggestions
-     * for the current request URL.
+     * Cached raw suggestions payload for the current request URL (array), or
+     * false when there is none. One passive transient read per request,
+     * shared by otto_has_live_suggestions() and get_live_suggestions().
      *
-     * @var bool|null
+     * @var array|false|null
      */
-    private $live_suggestions_cache = null;
+    private $live_suggestions_payload_cache = null;
 
     /**
      * Get singleton instance.
@@ -561,7 +562,7 @@ class Metasync_SEO_Conflict_Handler {
         $this->aioseo_has_description_cache = null;
         $this->sync_cache = [];
         $this->robots_suppress_cache = [];
-        $this->live_suggestions_cache = null;
+        $this->live_suggestions_payload_cache = null;
     }
 
     /**
@@ -1127,17 +1128,59 @@ class Metasync_SEO_Conflict_Handler {
      * @return bool
      */
     public function otto_has_live_suggestions() {
-        if ($this->live_suggestions_cache !== null) {
-            return $this->live_suggestions_cache;
+        return $this->read_live_suggestions() !== false;
+    }
+
+    /**
+     * The live suggestions payload for the current request URL, or null.
+     *
+     * Same single passive transient read as otto_has_live_suggestions()
+     * (no OTTO API call, one canonical cache key). Consumers that need the
+     * actual values — e.g. the throttled social-card emission path,
+     * which must reuse OTTO's og:/twitter: values without paying for the
+     * render's DOM rewrite — must treat null as "no live suggestions" and
+     * leave the page alone rather than inventing values.
+     *
+     * @return array|null
+     */
+    public function get_live_suggestions() {
+        $payload = $this->read_live_suggestions();
+        return is_array($payload) ? $payload : null;
+    }
+
+    /**
+     * Read (once per request) the raw OTTO suggestions transient payload.
+     *
+     * @return array|false The payload array, or false when OTTO is off or
+     *                     there is no entry for the current URL.
+     */
+    private function read_live_suggestions() {
+        if ($this->live_suggestions_payload_cache === null) {
+            $this->live_suggestions_payload_cache = false;
+
+            if ($this->is_otto_active()) {
+                $payload = $this->fetch_live_suggestions_payload();
+                if ($payload !== false) {
+                    $this->live_suggestions_payload_cache = $payload;
+                }
+            }
         }
 
-        if (!$this->is_otto_active()) {
-            $this->live_suggestions_cache = false;
-            return false;
-        }
+        return $this->live_suggestions_payload_cache;
+    }
 
+    /**
+     * The passive transient lookup behind read_live_suggestions().
+     *
+     * Kept separate from the once-per-request cache so the guard stack (OTTO
+     * active, HTTP context, upgrade window) stays readable. Every guard
+     * returns false: both the has-live check and the throttled emission path
+     * degrade to "no suggestions" rather than fataling the front end.
+     *
+     * @return array|false
+     */
+    private function fetch_live_suggestions_payload() {
         if (empty($_SERVER['HTTP_HOST']) || empty($_SERVER['REQUEST_URI'])) {
-            $this->live_suggestions_cache = false;
             return false;
         }
 
@@ -1156,13 +1199,11 @@ class Metasync_SEO_Conflict_Handler {
         // (same as OTTO being off) instead of fataling the front end.
         # @phpstan-ignore-next-line function.alreadyNarrowedType
         if (!method_exists('Metasync_Otto_Transient_Cache', 'current_request_url')) {
-            $this->live_suggestions_cache = false;
             return false;
         }
 
         $url = Metasync_Otto_Transient_Cache::current_request_url();
         if ($url === false) {
-            $this->live_suggestions_cache = false;
             return false;
         }
         $normalized = Metasync_Otto_Transient_Cache::normalize_cache_url($url);
@@ -1171,8 +1212,7 @@ class Metasync_SEO_Conflict_Handler {
         $site_id = is_multisite() ? get_current_blog_id() : 0;
         $cached  = get_transient('otto_suggestions_' . $site_id . '_' . $hash);
 
-        $this->live_suggestions_cache = ($cached !== false && !empty($cached));
-        return $this->live_suggestions_cache;
+        return ($cached !== false && is_array($cached) && !empty($cached)) ? $cached : false;
     }
 
     /**
@@ -2412,19 +2452,31 @@ class Metasync_SEO_Conflict_Handler {
     /**
      * Whether get_current_object_id() is currently answering with a post id.
      *
-     * On a taxonomy archive the queried object is a term, so that method returns
-     * a TERM id. Reading post meta with it answers with whatever post happens to
-     * share that number — a collision that is ordinary rather than exotic on any
-     * site with a few dozen terms. Every post-meta read keyed on
-     * get_current_object_id() has to gate on this.
-     *
-     * A term is the only case: on the static posts page and the front page the
-     * queried object is a real page, and its id is a genuine post id.
+     * On a taxonomy archive the queried object is a term, and on author, date,
+     * search, and post-type archives it is not a post either. Reading post meta
+     * with those ids answers with whatever post happens to share the number.
+     * Every post-meta read keyed on get_queried_object_id() has to gate on this.
      *
      * @return bool
      */
     private function current_object_is_post() {
-        return !$this->get_current_term();
+        if ($this->get_current_term()) {
+            return false;
+        }
+        // WooCommerce's shop is a post-backed archive. get_current_object_id()
+        // deliberately returns its assigned page ID, so preserve its post meta.
+        if (function_exists('is_shop') && is_shop()) {
+            return true;
+        }
+
+        if ((function_exists('is_author') && is_author())
+            || (function_exists('is_date') && is_date())
+            || (function_exists('is_search') && is_search())
+            || (function_exists('is_post_type_archive') && is_post_type_archive())) {
+            return false;
+        }
+
+        return true;
     }
 
     private function get_current_object_id() {
@@ -2773,7 +2825,7 @@ class Metasync_SEO_Conflict_Handler {
             return '';
         }
 
-        if ($this->get_current_term()) {
+        if (!$this->current_object_is_post()) {
             return '';
         }
 
@@ -2805,10 +2857,9 @@ class Metasync_SEO_Conflict_Handler {
             return '';
         }
 
-        // On a taxonomy archive the queried-object id is a term id; reading post
-        // meta with it would answer with whatever post shares that number. The
-        // term branch in each filter handles archives.
-        if ($this->get_current_term()) {
+        // Every non-singular archive can have an id that collides with a post.
+        // Never resolve post precedence tiers for those requests.
+        if (!$this->current_object_is_post()) {
             return '';
         }
 

@@ -463,9 +463,7 @@ class Metasync_Connect_Manager
                     // Once per connect attempt, even if the poll repeats. Skip when
                     // a timeout or abandon already closed this nonce so a start has
                     // exactly one terminal outcome.
-                    $outcome_key = 'metasync_connect_outcome_' . md5($nonce_token);
-                    if (!get_transient($outcome_key)) {
-                        set_transient($outcome_key, 'failure', 15 * MINUTE_IN_SECONDS);
+                    if ($this->claim_connect_outcome($nonce_token, 'failure')) {
                         Metasync_PostHog::feature_once('searchatlas_connect_failed', array(
                             'status_code' => $pull_status_code ?: 400,
                             'source' => 'pull',
@@ -484,6 +482,93 @@ class Metasync_Connect_Manager
         }
 
         wp_send_json_success(array('updated' => false));
+    }
+
+    /**
+     * Atomically claim the terminal outcome slot for a connect token.
+     *
+     * The browser beacon and pull poll can arrive concurrently. A transient
+     * read followed by a write is not sufficient because both requests can
+     * observe an empty slot. The timeout row's unique key and compare-and-swap
+     * update provide one winner on the database-backed transient store.
+     *
+     * @param string $nonce_token Connect token.
+     * @param string $outcome     Terminal outcome value.
+     * @return bool True only for the request that claimed the slot.
+     */
+    public function claim_connect_outcome($nonce_token, $outcome)
+    {
+        $key = 'metasync_connect_outcome_' . md5((string) $nonce_token);
+        $ttl = 15 * MINUTE_IN_SECONDS;
+
+        $using_ext_object_cache = function_exists('wp_using_ext_object_cache') && wp_using_ext_object_cache();
+        if (!$using_ext_object_cache && get_transient($key) !== false) {
+            return false;
+        }
+
+
+        global $wpdb;
+        if (!isset($wpdb) || !is_object($wpdb) || !method_exists($wpdb, 'query')) {
+            set_transient($key, (string) $outcome, $ttl);
+            return true;
+        }
+
+        $now = time();
+        $expires = $now + $ttl;
+        $timeout_option = '_transient_timeout_' . $key;
+        $value_option = '_transient_' . $key;
+        $existing_expires = $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- atomic transient claim probe
+            $wpdb->prepare(
+                "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1",
+                $timeout_option
+            )
+        );
+
+        if ($existing_expires !== null) {
+            if ((int) $existing_expires > $now) {
+                return false;
+            }
+            $updated = $wpdb->query( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- atomic compare-and-swap on the transient timeout row
+                $wpdb->prepare(
+                    "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s",
+                    (string) $expires,
+                    $timeout_option,
+                    (string) $existing_expires
+                )
+            );
+            if ((int) $updated !== 1) {
+                return false;
+            }
+
+            $wpdb->query( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- refresh the value paired with the claimed timeout row
+                $wpdb->prepare(
+                    "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s",
+                    maybe_serialize((string) $outcome),
+                    $value_option
+                )
+            );
+            return true;
+        }
+
+        $inserted = $wpdb->query( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- unique option_name insert is the atomic first claim
+            $wpdb->prepare(
+                "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+                $timeout_option,
+                (string) $expires
+            )
+        );
+        if ((int) $inserted !== 1) {
+            return false;
+        }
+
+        $wpdb->query( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- pair the claimed timeout row with its value row
+            $wpdb->prepare(
+                "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+                $value_option,
+                maybe_serialize((string) $outcome)
+            )
+        );
+        return true;
     }
 
     /**
@@ -574,13 +659,11 @@ class Metasync_Connect_Manager
             $reason = $defaults[$outcome];
         }
 
-        $outcome_key = 'metasync_connect_outcome_' . md5($nonce_token);
-        if (get_transient($outcome_key)) {
+        if (!$this->claim_connect_outcome($nonce_token, $outcome)) {
             wp_send_json_success(array('recorded' => false));
             return;
         }
 
-        set_transient($outcome_key, $outcome, 15 * MINUTE_IN_SECONDS);
         Metasync_PostHog::feature_once(
             $allowed[$outcome],
             array('reason' => $reason),

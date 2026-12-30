@@ -1042,6 +1042,27 @@ function metasync_start_otto(){
             if ( ! defined( 'DONOTCACHEPAGE' ) ) {
                 define( 'DONOTCACHEPAGE', true );
             }
+            // DONOTCACHEPAGE is plugin-level only. Nginx FastCGI, Varnish and
+            // Cloudflare never read it, and a throttled bot response carrying
+            // the injected social card must never be stored by them and
+            // replayed to a human. Mirror the logged-in no-store set the
+            // render path already sends.
+            if ( metasync_otto_class_provides( 'Metasync_Otto_Render_Strategy', 'no_store_headers' ) && ! headers_sent() ) {
+                foreach ( Metasync_Otto_Render_Strategy::no_store_headers( 'throttled-social-card' ) as $name => $value ) {
+                    header( $name . ': ' . $value );
+                }
+            }
+            // A throttled hit still owes the crawler its social card.
+            // The throttle skips OTTO's expensive DOM rewrite — not the
+            // og:/twitter: tags the card is made of. Without this, every
+            // repeat social-crawler hit inside the 5-minute window read a
+            // tag-less page and share previews broke on the second crawl.
+            // Guarded like the headless probe above so namespaced harnesses
+            // that eval this function in isolation still run; in production
+            // the emitter lives in this same file and always exists.
+            if ( function_exists( 'metasync_otto_emit_throttled_social_card' ) ) {
+                metasync_otto_emit_throttled_social_card();
+            }
             return;
         }
     }
@@ -1220,6 +1241,151 @@ function metasync_start_otto(){
 
     # call render
     $otto->render_route_html();
+}
+
+/**
+ * Emit the OTTO social card on a throttled bot request.
+ *
+ * Runs instead of the full render when the 5-minute bot throttle is already
+ * set. The page below stays plain WordPress output; this only re-runs the
+ * regex-level social-card passes (inject OTTO's og:/twitter: values from the
+ * live suggestions transient → dedup → metabox precedence) through an output
+ * buffer. No OTTO API call, no DOM rewrite.
+ *
+ * Every gate mirrors the one metasync_start_otto() applies AFTER the
+ * throttle on a first (unthrottled) request, in the same order. The
+ * throttled card must appear exactly when the first request's render would
+ * have produced one — mirroring fewer gates would emit tags on pages OTTO
+ * never touches (Divi pagination, search results, per-post disabled,
+ * custom/LPS pages), mirroring more would drop the card where the first
+ * request had one. When any gate fails, the plain page goes out — the same
+ * response the throttled branch produced before this fix.
+ *
+ * The 404 throttle branch (wp_cache_add, active only when
+ * metasync_otto_skip_on_404 is filtered off) is out of scope: 404 responses
+ * keep their bare behavior.
+ *
+ * @return void
+ */
+function metasync_otto_emit_throttled_social_card() {
+
+    # The 404 branch of the throttle shares $render_throttled but uses
+    # wp_cache_add, not the suggestions transient. Out of scope.
+    if ( is_404() ) {
+        return;
+    }
+
+    global $otto_enabled;
+
+    # Internal OTTO fetch requests never get OTTO output, and the unthrottled
+    # path strips their query parameters from REQUEST_URI/$_GET before the page
+    # is built. A throttled one must not buffer-and-inject instead: the page
+    # below was built from the still-unstripped parameters, so buffering would
+    # leak is_otto_page_fetch/otto_block_* into every form action and
+    # pagination link. Same detector, same
+    # upgrade-window guard, as the render path's internal-fetch branch.
+    # @phpstan-ignore-next-line function.alreadyNarrowedType
+    $otto_has_fetch_detector = class_exists('Metasync_Otto_Render_Strategy') && method_exists('Metasync_Otto_Render_Strategy', 'is_internal_fetch');
+    $otto_is_internal_fetch = $otto_has_fetch_detector
+        ? Metasync_Otto_Render_Strategy::is_internal_fetch()
+        : ! empty( $_GET['is_otto_page_fetch'] ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only loopback marker, request-scoped filters only
+    if ( $otto_is_internal_fetch ) {
+        return;
+    }
+
+    # Optionally skip OTTO processing for bot traffic (setting). On first
+    # requests this gate returns before any OTTO output is produced, so the
+    # throttled request must not emit a card either. The detection stats this
+    # gate logs on unthrottled requests are deliberately NOT logged here:
+    # throttled requests never reached them before this fix either.
+    if ( Metasync_Otto_Bot_Detector::get_instance()->should_skip_otto() ) {
+        return;
+    }
+
+    # WP Rocket compatibility mode 'disable_otto': OTTO is site-wide off.
+    if ( defined('WP_ROCKET_VERSION') || class_exists('WP_Rocket') ) {
+        if ( Metasync_Otto_Config::get_wp_rocket_compat_mode() === 'disable_otto' ) {
+            return;
+        }
+    }
+
+    # Divi AJAX pagination, and paginated archive requests on Divi sites.
+    $is_divi = defined('ET_BUILDER_VERSION')
+        || function_exists('et_setup_theme')
+        || wp_get_theme()->get_template() === 'Divi';
+    if ( isset($_GET['et_blog']) || ($is_divi && is_paged() && !is_singular()) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only front-end check that mirrors the render gate
+        return;
+    }
+
+    # Search-results pages: OTTO never runs here, so no card is owed.
+    if ( is_search() || !empty($_GET['s']) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only front-end check that mirrors the render gate
+        return;
+    }
+
+    # Per-post OTTO disable and custom/LPS pages — both singular-only gates,
+    # resolved the same way the render path resolves them.
+    $post_id = is_singular() ? ( get_queried_object_id() ?: get_the_ID() ) : 0;
+    if ( $post_id && class_exists('Metasync_Otto_Frontend_Toolbar') ) {
+        if ( Metasync_Otto_Frontend_Toolbar::is_otto_disabled( $post_id ) ) {
+            return;
+        }
+    }
+    if ( metasync_is_custom_or_lps_page( $post_id ) ) {
+        return;
+    }
+
+    # OTTO globally enabled.
+    if ( ! Metasync_Otto_Config::is_otto_enabled() ) {
+        return;
+    }
+    if ( ! $otto_enabled ) {
+        return;
+    }
+
+    # Upgrade-window guard, same as the render path: an opcache-fresh update
+    # can leave the DOM parser undefined; degrade to the plain page.
+    if ( ! class_exists( 'simplehtmldom\HtmlDocument' ) ) {
+        return;
+    }
+
+    # The live suggestions payload this URL's full render used. Passive
+    # transient read (same canonical key), never an API call. Without live
+    # suggestions there is nothing OTTO-side to merge and MetaSync's own
+    # emitters have already produced the same head they produce on every
+    # request — leave the page alone.
+    if ( ! class_exists('Metasync_SEO_Conflict_Handler') ) {
+        return;
+    }
+    $handler = Metasync_SEO_Conflict_Handler::get_instance();
+    # Update-window guard: an opcache can still hold the previous release's
+    # conflict handler, where the class exists without this method.
+    # @phpstan-ignore-next-line function.alreadyNarrowedType
+    if ( ! method_exists( $handler, 'get_live_suggestions' ) ) {
+        return;
+    }
+    $suggestions = $handler->get_live_suggestions();
+    if ( ! is_array( $suggestions ) ) {
+        return;
+    }
+
+    # Buffer the response and run the social-card passes on the final HTML.
+    # The buffer starts at `wp` so the callback sees the page after every
+    # other content filter (theme, SEO plugin, optimization plugins) has
+    # written its tags — the same vantage point the full render's buffer
+    # works from. DONOTCACHEPAGE is already defined by the caller.
+    if ( ! class_exists('Metasync_otto_html') ) {
+        return;
+    }
+    ob_start( function( $html ) use ( $suggestions ) {
+        try {
+            $otto_html = new Metasync_otto_html();
+            return $otto_html->apply_throttled_social_card( $html, $suggestions );
+        } catch ( \Throwable $e ) {
+            # Never break the page for the card: a throttled crawler gets the
+            # plain but complete response instead.
+            return $html;
+        }
+    } );
 }
 
 /**

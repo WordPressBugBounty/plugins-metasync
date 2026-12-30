@@ -4,7 +4,7 @@ Tags: seo, ai seo, otto, otto seo, schema
 Requires at least: 6.3
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 2.7.11
+Stable tag: 2.7.12
 License: GPL v3
 License URI: https://www.gnu.org/licenses/gpl-3.0.txt
 
@@ -116,6 +116,19 @@ Yes. The 404 Monitor logs every not-found URL with hit counts and suggests redir
 2.7.8 brings important fixes for SEO output, OTTO behavior and settings, plus stability improvements. Updating takes about a minute and all of your settings are preserved.
 
 == Changelog ==
+= 2.7.12 =
+* Fix: CSS and JavaScript minification no longer publishes PHP source when an asset URL points at a PHP file, and previously cached copies are purged
+* Fix: Redirects work correctly on subdirectory installs, and relative destinations stay inside the site
+* Fix: Social crawlers receive Open Graph and Twitter tags on repeat visits to OTTO pages that are throttled
+* Fix: OTTO de-duplication no longer removes tags that use data- attributes
+* Fix: Author archives no longer show the SEO title and description of a post that shares the same ID
+* Fix: Bing IndexNow auto-submission respects its off setting
+* Fix: Scheduled tasks are removed when the plugin is deactivated or uninstalled
+* Fix: Issue reports no longer send blank white-label fields
+* Improvement: Plugin settings can be exported and imported between sites by token or file, with a preview before applying and an undo option
+* Improvement: Every Search Atlas connection attempt now records its outcome, including timeouts and cancellations
+* Improvement: MCP tools declare standard annotations (title, read-only, destructive) so AI clients can handle them correctly
+
 = 2.7.11 =
 * Fix: The OTTO HTTP fallback no longer serves optimized pages to crawlers when the page's robots meta blocks indexing
 * Fix: OTTO server-side rendering no longer fails on pages with very large inline styles

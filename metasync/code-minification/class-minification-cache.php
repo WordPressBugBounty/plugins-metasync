@@ -109,6 +109,51 @@ class Metasync_Minification_Cache {
     }
 
     /**
+     * Whether a mapped asset path may be read as a static source file of the
+     * given type ('css' or 'js').
+     *
+     * The minifiers map an asset URL to a path by stripping the query string
+     * and prefixing ABSPATH / WP_CONTENT_DIR, so a PHP-backed asset
+     * (admin-ajax.php?action=..., plugins/x/style.php) resolves to a real PHP
+     * file on disk whose raw source must never be read and published as a
+     * cached asset. Only an existing regular file whose real path stays inside
+     * the WordPress root (or WP_CONTENT_DIR when it lives outside ABSPATH)
+     * and whose extension is exactly the asset type is allowed; everything
+     * else keeps its original tag. This also rejects `..` segments in the URL
+     * that would otherwise resolve outside the web root.
+     *
+     * @param string $local_path Candidate absolute path from the URL mapping.
+     * @param string $extension  Required file extension ('css' or 'js').
+     * @return bool True when the file may be minified.
+     */
+    public static function is_allowed_source_file(string $local_path, string $extension): bool {
+        $real = realpath($local_path);
+        if ($real === false || !is_file($real)) {
+            return false;
+        }
+
+        if (strtolower(pathinfo($real, PATHINFO_EXTENSION)) !== strtolower($extension)) {
+            return false;
+        }
+
+        $roots = [realpath(ABSPATH)];
+        $content_dir = defined('WP_CONTENT_DIR') ? WP_CONTENT_DIR : ABSPATH . 'wp-content';
+        $content_real = realpath($content_dir);
+        if ($content_real !== false) {
+            $roots[] = $content_real;
+        }
+
+        $normalized = wp_normalize_path($real);
+        foreach ($roots as $root) {
+            if ($root !== false && strpos($normalized, wp_normalize_path($root) . '/') === 0) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Store a minified file in cache.
      *
      * @param string $handle    The enqueue handle.
@@ -121,6 +166,15 @@ class Metasync_Minification_Cache {
         // Never store an empty result: a comment-only file minifies to
         // nothing, and serving a zero-byte script breaks the page.
         if (trim($content) === '') {
+            return false;
+        }
+
+        // Defence in depth: never publish PHP source as a static asset, even
+        // if a non-PHP path slipped past the source-file check (e.g. a .css
+        // file that a host is configured to execute as PHP). The caller keeps
+        // the original tag when this returns false.
+        $scan_content = preg_replace('/^\xEF\xBB\xBF/', '', $content);
+        if (strpos((string) $scan_content, '<?') !== false) {
             return false;
         }
 
@@ -318,21 +372,26 @@ class Metasync_Minification_Cache {
             return false;
         }
 
-        $items = new \RecursiveIteratorIterator(
-            new \RecursiveDirectoryIterator($dir, \RecursiveDirectoryIterator::SKIP_DOTS),
-            \RecursiveIteratorIterator::CHILD_FIRST
-        );
+        try {
+            $items = new \RecursiveIteratorIterator(
+                new \RecursiveDirectoryIterator($dir, \RecursiveDirectoryIterator::SKIP_DOTS),
+                \RecursiveIteratorIterator::CHILD_FIRST
+            );
 
-        foreach ($items as $item) {
-            if ($item->isDir()) {
-                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_rmdir
-                rmdir($item->getRealPath());
-            } else {
-                // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink
-                unlink($item->getRealPath());
+            $success = true;
+            foreach ($items as $item) {
+                if ($item->isDir()) {
+                    // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_rmdir
+                    $success = rmdir($item->getRealPath()) && $success;
+                } else {
+                    // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink
+                    $success = unlink($item->getRealPath()) && $success;
+                }
             }
-        }
 
-        return true;
+            return $success;
+        } catch (\Throwable $e) {
+            return false;
+        }
     }
 }

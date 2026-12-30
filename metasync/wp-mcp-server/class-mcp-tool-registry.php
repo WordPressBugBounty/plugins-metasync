@@ -25,7 +25,7 @@ class MCP_Tool_Registry {
     /**
      * Cache key for tools list
      */
-    const CACHE_KEY = 'metasync_mcp_tools_list';
+    const CACHE_KEY = 'metasync_mcp_tools_list_v2';
 
     /**
      * Cache expiration (5 minutes)
